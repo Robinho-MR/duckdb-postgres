@@ -1,0 +1,880 @@
+#include "pg_scan.hpp"
+
+#include <cmath>
+#include <cstring>
+
+namespace postgres_scanner {
+
+//===--------------------------------------------------------------------===//
+// Bind
+//===--------------------------------------------------------------------===//
+void PgScanBindData::SetTablePages(Context &context, const PgDatabase &database, int64_t approx_num_pages,
+                                   bool parallel) {
+	auto setting = UnsignedSetting(context, "pg_pages_per_task");
+	pages_per_task = setting && *setting > 0 ? *setting : DEFAULT_PAGES_PER_TASK;
+	bool use_ctid_scan = BooleanSetting(context, "pg_use_ctid_scan", true);
+	if (use_text_protocol || query_mode == PgQueryMode::PLAIN_QUERY_BINARY) {
+		// a ctid scan is only supported for the binary copy
+		use_ctid_scan = false;
+	}
+	if (database.GetVersion().major_v < 14) {
+		// a parallel ctid scan is not efficient on older versions (duckdb/postgres_scanner#186)
+		use_ctid_scan = false;
+	}
+	if (approx_num_pages < 0) {
+		// e.g. a partitioned table
+		use_ctid_scan = false;
+	}
+	pages_approx = use_ctid_scan ? static_cast<idx_t>(approx_num_pages) : 0;
+	if (!parallel || use_text_protocol) {
+		max_threads = 1;
+	} else {
+		max_threads = pages_approx / pages_per_task;
+		if (max_threads < 1) {
+			max_threads = 1;
+		}
+	}
+}
+
+namespace {
+
+//===--------------------------------------------------------------------===//
+// States
+//===--------------------------------------------------------------------===//
+struct PgScanGlobalState {
+	std::mutex lock;
+	PgDatabase *database = nullptr;
+	PgTransaction *transaction = nullptr;
+	//! For postgres_query without the transaction
+	std::unique_ptr<PGConnection> own_connection;
+	std::vector<idx_t> column_ids;
+	std::vector<PgType> column_types;
+	std::string select_list;
+	idx_t page_idx = 0;
+	idx_t batch_idx = 0;
+	idx_t max_threads = 1;
+	bool single_task_taken = false;
+	//! The table is read with one query rather than in ctid ranges
+	bool single_query = false;
+	bool used_main_connection = false;
+	std::string snapshot;
+	//! A command of postgres_query / postgres_execute: its row count, returned once
+	bool command_done = false;
+	int64_t command_rows = 0;
+	//! The result of a query with parameters, read whole
+	std::unique_ptr<PGResult> params_result;
+	bool params_result_taken = false;
+
+	~PgScanGlobalState() {
+		if (own_connection && database) {
+			database->GetPool().Release(std::move(own_connection));
+		}
+	}
+};
+
+struct PgScanLocalState {
+	PgDatabase *database = nullptr;
+	PgTransaction *transaction = nullptr;
+	//! A connection of this thread, in a transaction on the snapshot of the transaction
+	std::unique_ptr<PGConnection> worker_connection;
+	PGConnection *connection = nullptr;
+	bool on_transaction = false;
+	std::unique_ptr<PgResultStream> stream;
+	std::string sql;
+	bool has_task = false;
+	bool exec = false;
+	bool finished = false;
+	idx_t batch_idx = 0;
+	std::unique_ptr<PgBinaryParser> parser;
+	bool header_read = false;
+	std::unique_ptr<PGResult> chunk;
+	idx_t chunk_row = 0;
+	//! The rows of a query with parameters
+	PGResult *params_result = nullptr;
+
+	~PgScanLocalState() {
+		stream.reset();
+		if (worker_connection) {
+			// a connection in the middle of a COPY is not reused
+			worker_connection.reset();
+		}
+	}
+};
+
+bool IsRowIdColumn(idx_t column) {
+	return column == VirtualTableInfo::ROW_ID_COLUMN;
+}
+
+bool IsTableOidColumn(const PgScanBindData &bind, idx_t column) {
+	return bind.has_table_oid && column == VirtualTableInfo::FIRST_VIRTUAL_COLUMN;
+}
+
+bool ContainsCastToVarcharDeep(const PgType &type) {
+	if (type.info == PgTypeAnnotation::CAST_TO_VARCHAR) {
+		return true;
+	}
+	for (auto &child : type.children) {
+		if (ContainsCastToVarcharDeep(child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The select list of the scan, and the type each column is read as
+void BuildSelectList(const PgScanBindData &bind, PgScanGlobalState &gstate, bool use_text_protocol) {
+	std::string result;
+	bool names_required = bind.names.size() != gstate.column_ids.size();
+	for (idx_t i = 0; i < gstate.column_ids.size(); i++) {
+		auto column = gstate.column_ids[i];
+		if (column != i) {
+			names_required = true;
+		}
+		if (!result.empty()) {
+			result += ", ";
+		}
+		if (IsRowIdColumn(column)) {
+			if (bind.table_name.empty()) {
+				result += "NULL";
+				gstate.column_types.push_back(PgType::Simple(LogicalTypeId::BIGINT, "BIGINT"));
+			} else {
+				result += "ctid";
+				gstate.column_types.push_back(PgType::Simple(LogicalTypeId::BIGINT, "BIGINT", PgTypeAnnotation::CTID));
+			}
+			names_required = true;
+			continue;
+		}
+		if (IsTableOidColumn(bind, column)) {
+			result += bind.table_name.empty() ? "NULL" : "tableoid::BIGINT";
+			gstate.column_types.push_back(PgType::Simple(LogicalTypeId::BIGINT, "BIGINT"));
+			names_required = true;
+			continue;
+		}
+		if (TableFunction::IsVirtualColumn(column) || column >= bind.names.size()) {
+			// e.g. the column of COUNT(*)
+			result += "NULL";
+			gstate.column_types.push_back(PgType::Simple(LogicalTypeId::BIGINT, "BIGINT"));
+			names_required = true;
+			continue;
+		}
+		auto &type = bind.types[column];
+		result += pgutil::WriteIdentifier(bind.names[column]);
+		if (type.info == PgTypeAnnotation::TEXT_PROTOCOL_ONLY && !use_text_protocol) {
+			ThrowError(ErrorCode::NOT_IMPLEMENTED, "Error reading table \"" + bind.table_name + "\" - column \"" +
+			                                           bind.names[column] +
+			                                           "\" can only be read using the text protocol, use "
+			                                           "pg_query_mode = 'PLAIN_QUERY_TEXT'");
+		}
+		if (type.info == PgTypeAnnotation::CAST_TO_VARCHAR) {
+			result += "::VARCHAR";
+			names_required = true;
+		} else if (type.id == LogicalTypeId::LIST) {
+			if (type.info == PgTypeAnnotation::STANDARD && type.children[0].info == PgTypeAnnotation::CAST_TO_VARCHAR) {
+				result += "::VARCHAR[]";
+				names_required = true;
+			}
+		} else if (ContainsCastToVarcharDeep(type)) {
+			ThrowError(ErrorCode::NOT_IMPLEMENTED, "Error reading table \"" + bind.table_name +
+			                                           "\" - cast to varchar not implemented for composite column \"" +
+			                                           bind.names[column] + "\" (type " + type.sql + ")");
+		}
+		gstate.column_types.push_back(type);
+	}
+	if (bind.table_name.empty() && !names_required) {
+		result.clear();
+	}
+	gstate.select_list = std::move(result);
+}
+
+std::string BuildQuery(const PgScanBindData &bind, const PgScanGlobalState &gstate, bool ctid_range, idx_t task_min,
+                       idx_t task_max) {
+	std::string filter;
+	if (ctid_range) {
+		filter = "WHERE ctid BETWEEN '(" + std::to_string(task_min) + ",0)'::tid AND '(" + std::to_string(task_max) +
+		         ",0)'::tid";
+	}
+	for (auto &condition : bind.conditions) {
+		filter += filter.empty() ? "WHERE " : " AND ";
+		filter += condition;
+	}
+	std::string query;
+	if (bind.table_name.empty()) {
+		if (!gstate.select_list.empty()) {
+			query = "SELECT " + gstate.select_list + " FROM (" + bind.sql + ") AS __unnamed_subquery " + filter;
+		} else if (!filter.empty()) {
+			query = bind.sql + " " + filter;
+		} else {
+			query = bind.sql;
+		}
+	} else {
+		query = "SELECT " + gstate.select_list + " FROM " + pgutil::WriteIdentifier(bind.schema_name) + "." +
+		        pgutil::WriteIdentifier(bind.table_name) + " " + filter;
+	}
+	if (!(bind.use_text_protocol || bind.query_mode == PgQueryMode::PLAIN_QUERY_BINARY)) {
+		query = "COPY (" + query + ") TO STDOUT (FORMAT \"binary\");";
+	}
+	return query;
+}
+
+//! Gives the local state its next ctid range (or the whole table), false when there is none left
+bool NextTask(const PgScanBindData &bind, PgScanGlobalState &gstate, PgScanLocalState &lstate) {
+	std::lock_guard<std::mutex> guard(gstate.lock);
+	lstate.exec = false;
+	lstate.header_read = false;
+	if (bind.pages_approx == 0 || gstate.single_query) {
+		if (gstate.single_task_taken) {
+			return false;
+		}
+		gstate.single_task_taken = true;
+		lstate.batch_idx = gstate.batch_idx++;
+		lstate.sql = BuildQuery(bind, gstate, false, 0, POSTGRES_TID_MAX);
+		return true;
+	}
+	if (gstate.page_idx >= bind.pages_approx) {
+		return false;
+	}
+	lstate.batch_idx = gstate.batch_idx++;
+	auto page_max = gstate.page_idx + bind.pages_per_task;
+	if (page_max >= bind.pages_approx || page_max > POSTGRES_TID_MAX) {
+		// relpages is an estimate: the last task reads to the end
+		page_max = POSTGRES_TID_MAX;
+	}
+	lstate.sql = BuildQuery(bind, gstate, true, gstate.page_idx, page_max);
+	gstate.page_idx = page_max;
+	return true;
+}
+
+void ConnectWorker(Context &context, PgScanGlobalState &gstate, PgScanLocalState &lstate) {
+	auto &database = *gstate.database;
+	lstate.worker_connection = database.Connect();
+	auto &connection = *lstate.worker_connection;
+	connection.Execute(&context, database.BeginTransactionQuery());
+	if (!gstate.snapshot.empty()) {
+		connection.Execute(&context, "SET TRANSACTION SNAPSHOT '" + gstate.snapshot + "'");
+	}
+	auto statement_timeout = UnsignedSetting(context, "pg_statement_timeout_millis");
+	if (statement_timeout) {
+		connection.Execute(&context, "SET statement_timeout=" + std::to_string(*statement_timeout));
+	}
+	auto idle_timeout = UnsignedSetting(context, "pg_idle_in_transaction_timeout_millis");
+	if (idle_timeout) {
+		connection.Execute(&context, "SET idle_in_transaction_session_timeout=" + std::to_string(*idle_timeout));
+	}
+	lstate.connection = lstate.worker_connection.get();
+}
+
+struct PgScanGlobalHolder {
+	std::unique_ptr<PgScanGlobalState> state;
+};
+
+struct PgScanLocalHolder {
+	std::unique_ptr<PgScanLocalState> state;
+};
+
+bool UsesTextProtocol(const PgScanBindData &bind) {
+	return bind.use_text_protocol;
+}
+
+} // namespace
+
+//===--------------------------------------------------------------------===//
+// Init
+//===--------------------------------------------------------------------===//
+void PostgresScanInitGlobal(TableFunction::InitGlobalInput &input) {
+	auto &bind = input.GetBindData<PgScanBindData>();
+	auto &context = input.GetContext();
+	auto gstate = std::make_unique<PgScanGlobalState>();
+	auto database = PgDatabase::Find(context, bind.database_name);
+	if (!database) {
+		ThrowError(ErrorCode::BINDER, "Failed to find attached Postgres database \"" + bind.database_name + "\"");
+	}
+	gstate->database = database;
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		gstate->column_ids.push_back(input.GetColumnIndex(i));
+	}
+	PGConnection *connection;
+	std::unique_lock<std::recursive_mutex> guard;
+	if (bind.use_transaction) {
+		gstate->transaction = &PgDatabase::GetTransaction(context, bind.database_name, false);
+		guard = gstate->transaction->LockConnection(&context, connection);
+	} else {
+		gstate->own_connection = database->GetPool().Acquire();
+		connection = gstate->own_connection.get();
+	}
+	for (auto &query : bind.preliminary_queries) {
+		connection->Execute(&context, query);
+	}
+	if (bind.command_only || !bind.params.empty()) {
+		// run at execution rather than bind, so that EXPLAIN does not run it
+		// a command without parameters runs as a simple query, which can hold several statements
+		auto result = bind.params.empty()
+		                  ? connection->Query(&context, bind.sql)
+		                  : connection->QueryParams(&context, bind.sql, bind.params, bind.command_only ? 0 : 1);
+		if (bind.clear_catalog_cache && gstate->transaction) {
+			gstate->transaction->ClearCache();
+		}
+		if (bind.command_only) {
+			gstate->command_rows = result->AffectedRows();
+		} else {
+			gstate->params_result = std::move(result);
+		}
+		input.SetMaxThreads(1);
+		input.SetGlobalState<PgScanGlobalHolder>(PgScanGlobalHolder {std::move(gstate)});
+		return;
+	}
+	BuildSelectList(bind, *gstate, UsesTextProtocol(bind));
+	gstate->max_threads = bind.max_threads;
+	if (gstate->transaction && database->TransactionModifies(context)) {
+		// other connections do not see what the transaction wrote, and a query that starts after a write of the
+		// statement would see it: the table is read with a single query
+		gstate->max_threads = 1;
+		gstate->single_query = true;
+	}
+	if (gstate->max_threads > 1 && database->GetIsolationLevel() != PgIsolationLevel::READ_COMMITTED &&
+	    gstate->transaction) {
+		// the threads read on the snapshot of the transaction
+		std::string error;
+		auto result = connection->TryQuery(&context, "SELECT pg_export_snapshot()", &error);
+		if (result && result->Count() > 0) {
+			gstate->snapshot = result->GetString(0, 0);
+		}
+	}
+	input.SetMaxThreads(gstate->max_threads);
+	input.SetGlobalState<PgScanGlobalHolder>(PgScanGlobalHolder {std::move(gstate)});
+}
+
+void PostgresScanInitLocal(TableFunction::InitLocalInput &input) {
+	auto &bind = input.GetBindData<PgScanBindData>();
+	auto &gstate = *input.GetGlobalState<PgScanGlobalHolder>().state;
+	auto &context = input.GetContext();
+	auto lstate = std::make_unique<PgScanLocalState>();
+	lstate->database = gstate.database;
+	lstate->transaction = gstate.transaction;
+	lstate->parser = std::make_unique<PgBinaryParser>(bind.type_config);
+	if (bind.command_only || gstate.params_result) {
+		input.SetLocalState<PgScanLocalHolder>(PgScanLocalHolder {std::move(lstate)});
+		return;
+	}
+	bool use_main;
+	{
+		std::lock_guard<std::mutex> guard(gstate.lock);
+		use_main = !gstate.used_main_connection;
+		gstate.used_main_connection = true;
+	}
+	if (use_main) {
+		if (gstate.transaction) {
+			lstate->connection = &gstate.transaction->GetConnection(&context);
+			lstate->on_transaction = true;
+		} else {
+			lstate->connection = gstate.own_connection.get();
+		}
+		lstate->has_task = NextTask(bind, gstate, *lstate);
+	} else {
+		lstate->has_task = NextTask(bind, gstate, *lstate);
+		if (lstate->has_task) {
+			ConnectWorker(context, gstate, *lstate);
+		}
+	}
+	input.SetLocalState<PgScanLocalHolder>(PgScanLocalHolder {std::move(lstate)});
+}
+
+//===--------------------------------------------------------------------===//
+// Exec
+//===--------------------------------------------------------------------===//
+static void ReadPlainRows(Factory &factory, const PgScanBindData &bind, PgScanLocalState &lstate, PGResult &result,
+                          idx_t &result_row, std::vector<VectorSink> &sinks, idx_t &row, idx_t capacity) {
+	auto columns = result.ColumnCount();
+	if (columns != sinks.size()) {
+		ThrowError(ErrorCode::INVALID_INPUT, "Postgres reader - expected " + std::to_string(sinks.size()) +
+		                                         " column(s), got " + std::to_string(columns));
+	}
+	auto binary = PQfformat(result.res, 0) == 1 || (columns > 0 && PQbinaryTuples(result.res));
+	while (row < capacity && result_row < result.Count()) {
+		for (idx_t c = 0; c < columns; c++) {
+			auto &sink = sinks[c];
+			if (result.IsNull(result_row, c)) {
+				sink.SetNull(row);
+				continue;
+			}
+			auto value = result.GetView(result_row, c);
+			if (binary) {
+				lstate.parser->SetBuffer(value.data(), value.size());
+				lstate.parser->ParseValue(sink, static_cast<int32_t>(value.size()), row);
+			} else {
+				ParseTextValue(factory, sink, value, row, bind.type_config.numeric_nan_as_null);
+			}
+		}
+		result_row++;
+		row++;
+	}
+}
+
+void PostgresScanExec(TableFunction::ExecInput &input) {
+	auto &bind = input.GetBindData<PgScanBindData>();
+	auto &gstate = *input.GetGlobalState<PgScanGlobalHolder>().state;
+	auto &lstate = *input.GetLocalState<PgScanLocalHolder>().state;
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto output = input.GetOutputChunk();
+	if (bind.command_only) {
+		std::lock_guard<std::mutex> guard(gstate.lock);
+		auto vec = output.GetVector(0);
+		if (gstate.command_done) {
+			vec.SetSize(0);
+			return;
+		}
+		gstate.command_done = true;
+		vec.SetSize(1);
+		vec.GetDataMutable<int64_t>()[0] = gstate.command_rows;
+		vec.GetValidityMutable().SetValid(0);
+		return;
+	}
+	auto capacity = output.GetCapacity();
+	std::vector<VectorSink> sinks;
+	auto &types = gstate.params_result ? bind.types : gstate.column_types;
+	for (idx_t i = 0; i < output.GetVectorCount(); i++) {
+		auto &type =
+		    gstate.params_result ? types[gstate.column_ids[i] < types.size() ? gstate.column_ids[i] : 0] : types[i];
+		sinks.emplace_back(output.GetVector(i), type, &factory);
+		sinks.back().Begin(capacity);
+	}
+	idx_t row = 0;
+	if (gstate.params_result) {
+		// a query with parameters: every column of the result is read, projected here
+		std::lock_guard<std::mutex> guard(gstate.lock);
+		auto &result = *gstate.params_result;
+		while (row < capacity && lstate.chunk_row < result.Count()) {
+			for (idx_t c = 0; c < sinks.size(); c++) {
+				auto column = gstate.column_ids[c];
+				if (column >= bind.types.size() || result.IsNull(lstate.chunk_row, column)) {
+					sinks[c].SetNull(row);
+					continue;
+				}
+				auto value = result.GetView(lstate.chunk_row, column);
+				lstate.parser->SetBuffer(value.data(), value.size());
+				lstate.parser->ParseValue(sinks[c], static_cast<int32_t>(value.size()), row);
+			}
+			lstate.chunk_row++;
+			row++;
+		}
+		for (auto &sink : sinks) {
+			sink.Finish(row);
+		}
+		return;
+	}
+	bool copy = !(bind.use_text_protocol || bind.query_mode == PgQueryMode::PLAIN_QUERY_BINARY);
+	while (row < capacity && !lstate.finished) {
+		if (!lstate.has_task) {
+			if (!NextTask(bind, gstate, lstate)) {
+				lstate.finished = true;
+				break;
+			}
+			lstate.has_task = true;
+			if (!lstate.connection) {
+				ConnectWorker(context, gstate, lstate);
+			}
+		}
+		if (!lstate.exec) {
+			lstate.stream = std::make_unique<PgResultStream>(*lstate.connection,
+			                                                 lstate.on_transaction ? lstate.transaction : nullptr, copy,
+			                                                 bind.use_text_protocol ? 0 : 1);
+			lstate.stream->Begin(&context, lstate.sql);
+			lstate.exec = true;
+			lstate.header_read = false;
+			lstate.chunk.reset();
+			lstate.chunk_row = 0;
+			if (bind.clear_catalog_cache && lstate.transaction) {
+				lstate.transaction->ClearCache();
+			}
+		}
+		bool task_done = false;
+		if (copy) {
+			auto &parser = *lstate.parser;
+			while (row < capacity) {
+				if (!parser.Ready()) {
+					const char *data;
+					idx_t size;
+					if (!lstate.stream->NextCopyRow(&context, data, size)) {
+						task_done = true;
+						break;
+					}
+					parser.SetBuffer(data, size);
+				}
+				if (!lstate.header_read) {
+					parser.CheckHeader();
+					lstate.header_read = true;
+					continue;
+				}
+				bool has_row = sinks.empty() ? parser.SkipRow() : parser.ReadRow(sinks, row);
+				if (has_row) {
+					row++;
+				}
+			}
+		} else {
+			while (row < capacity) {
+				if (!lstate.chunk || lstate.chunk_row >= lstate.chunk->Count()) {
+					lstate.chunk = lstate.stream->NextChunk(&context);
+					lstate.chunk_row = 0;
+					if (!lstate.chunk) {
+						task_done = true;
+						break;
+					}
+				}
+				ReadPlainRows(factory, bind, lstate, *lstate.chunk, lstate.chunk_row, sinks, row, capacity);
+			}
+		}
+		if (task_done) {
+			lstate.stream.reset();
+			lstate.has_task = false;
+		}
+	}
+	for (auto &sink : sinks) {
+		sink.Finish(row);
+	}
+}
+
+void PostgresScanProgress(TableFunction::ProgressInput &input) {
+	auto &bind = input.GetBindData<PgScanBindData>();
+	auto holder = input.TryGetGlobalState<PgScanGlobalHolder>();
+	if (!holder || !holder->state || bind.pages_approx == 0) {
+		input.SetProgress(0);
+		return;
+	}
+	auto &gstate = *holder->state;
+	std::lock_guard<std::mutex> guard(gstate.lock);
+	double progress = static_cast<double>(gstate.page_idx) / static_cast<double>(bind.pages_approx);
+	input.SetProgress(progress > 1 ? 1 : progress);
+}
+
+void PostgresScanPartitionData(TableFunction::PartitionDataInput &input) {
+	auto &lstate = *input.GetLocalState<PgScanLocalHolder>().state;
+	input.SetBatchIndex(lstate.batch_idx);
+}
+
+//===--------------------------------------------------------------------===//
+// Filter pushdown
+//===--------------------------------------------------------------------===//
+namespace {
+
+struct FilterContext {
+	PgScanBindData &bind;
+	TableFunction::FilterPushdownInput &input;
+};
+
+struct PushableColumn {
+	std::string sql;
+	LogicalTypeId id;
+	bool is_text = false;
+};
+
+std::optional<PushableColumn> GetPushableColumn(FilterContext &filter, const Expression &expr) {
+	if (expr.GetType() != ExpressionType::BOUND_COLUMN_REF) {
+		return std::nullopt;
+	}
+	auto column = filter.input.GetColumnIndex(expr.GetColumnIndex());
+	auto &bind = filter.bind;
+	if (IsTableOidColumn(bind, column)) {
+		return PushableColumn {"tableoid", LogicalTypeId::BIGINT, false};
+	}
+	if (TableFunction::IsVirtualColumn(column) || column >= bind.names.size()) {
+		return std::nullopt;
+	}
+	auto &type = bind.types[column];
+	auto name = pgutil::WriteIdentifier(bind.names[column]);
+	switch (type.info) {
+	case PgTypeAnnotation::STANDARD:
+		break;
+	case PgTypeAnnotation::FIXED_LENGTH_CHAR:
+	case PgTypeAnnotation::JSONB:
+	case PgTypeAnnotation::CAST_TO_VARCHAR:
+		// compared as the text DuckDB reads
+		return PushableColumn {name + "::TEXT", LogicalTypeId::VARCHAR, true};
+	default:
+		return std::nullopt;
+	}
+	switch (type.id) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::UUID:
+		return PushableColumn {name, type.id, false};
+	case LogicalTypeId::VARCHAR: {
+		auto type_name = column < bind.pg_type_names.size() ? bind.pg_type_names[column] : std::string();
+		if (!type_name.empty() && type_name != "text" && type_name != "character varying" &&
+		    !pgutil::StartsWith(type_name, "character varying(")) {
+			// e.g. JSON, which has no comparison, or CITEXT, which ignores the case
+			return PushableColumn {name + "::TEXT", LogicalTypeId::VARCHAR, true};
+		}
+		return PushableColumn {name, LogicalTypeId::VARCHAR, true};
+	}
+	default:
+		return std::nullopt;
+	}
+}
+
+bool IsIntegral(LogicalTypeId id) {
+	switch (id) {
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+		return true;
+	default:
+		return false;
+	}
+}
+
+std::optional<std::string> PushableConstant(const Expression &expr, const PushableColumn &column) {
+	if (expr.GetType() != ExpressionType::VALUE_CONSTANT) {
+		return std::nullopt;
+	}
+	auto value = expr.GetConstantValue();
+	if (value.IsNull()) {
+		return std::nullopt;
+	}
+	auto id = value.GetLogicalType().GetTypeId();
+	switch (column.id) {
+	case LogicalTypeId::BOOLEAN:
+		if (id != LogicalTypeId::BOOLEAN) {
+			return std::nullopt;
+		}
+		return std::string(value.Get<bool>() ? "true" : "false");
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UINTEGER:
+		if (!IsIntegral(id)) {
+			return std::nullopt;
+		}
+		return value.ToText();
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE: {
+		if (id != LogicalTypeId::FLOAT && id != LogicalTypeId::DOUBLE) {
+			return std::nullopt;
+		}
+		auto number = value.Get<double>();
+		if (!std::isfinite(number) || (number == 0 && std::signbit(number))) {
+			return std::nullopt;
+		}
+		// the exact value, which Postgres compares as DOUBLE PRECISION like DuckDB compares the FLOAT
+		char buffer[64];
+		snprintf(buffer, sizeof(buffer), "%.17g", number);
+		return std::string(buffer) + "::DOUBLE PRECISION";
+	}
+	case LogicalTypeId::DECIMAL:
+		if (id != LogicalTypeId::DECIMAL && !IsIntegral(id)) {
+			return std::nullopt;
+		}
+		return value.ToText();
+	case LogicalTypeId::DATE:
+		if (id != LogicalTypeId::DATE) {
+			return std::nullopt;
+		}
+		return pgutil::WriteLiteral(value.ToText()) + "::DATE";
+	case LogicalTypeId::TIMESTAMP:
+		if (id != LogicalTypeId::TIMESTAMP) {
+			return std::nullopt;
+		}
+		return pgutil::WriteLiteral(value.ToText()) + "::TIMESTAMP";
+	case LogicalTypeId::UUID:
+		if (id != LogicalTypeId::UUID) {
+			return std::nullopt;
+		}
+		return pgutil::WriteLiteral(value.ToText()) + "::UUID";
+	case LogicalTypeId::VARCHAR: {
+		if (id != LogicalTypeId::VARCHAR) {
+			return std::nullopt;
+		}
+		auto text = std::string(value.Get<varchar_t>().view());
+		if (text.find('\0') != std::string::npos) {
+			return std::nullopt;
+		}
+		return pgutil::WriteLiteral(text);
+	}
+	default:
+		return std::nullopt;
+	}
+}
+
+const char *ComparisonOperator(ExpressionType type, bool flip) {
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+		return "=";
+	case ExpressionType::COMPARE_NOTEQUAL:
+		return "<>";
+	case ExpressionType::COMPARE_LESSTHAN:
+		return flip ? ">" : "<";
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return flip ? "<" : ">";
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return flip ? ">=" : "<=";
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return flip ? "<=" : ">=";
+	case ExpressionType::COMPARE_DISTINCT_FROM:
+		return "IS DISTINCT FROM";
+	case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+		return "IS NOT DISTINCT FROM";
+	default:
+		return nullptr;
+	}
+}
+
+//! A string column compared by order: in the byte order DuckDB compares strings in
+std::string OrderedColumn(const PushableColumn &column) {
+	return column.is_text ? column.sql + " COLLATE \"C\"" : column.sql;
+}
+
+std::optional<std::string> TransformFilter(FilterContext &filter, const Expression &expr) {
+	auto type = expr.GetType();
+	switch (type) {
+	case ExpressionType::CONJUNCTION_AND:
+	case ExpressionType::CONJUNCTION_OR: {
+		std::string result;
+		for (idx_t i = 0; i < expr.GetChildCount(); i++) {
+			auto child = TransformFilter(filter, expr.GetChild(i));
+			if (!child) {
+				return std::nullopt;
+			}
+			result += (i == 0 ? "(" : (type == ExpressionType::CONJUNCTION_AND ? " AND " : " OR ")) + *child;
+		}
+		return result + ")";
+	}
+	case ExpressionType::OPERATOR_IS_NULL:
+	case ExpressionType::OPERATOR_IS_NOT_NULL: {
+		auto column = GetPushableColumn(filter, expr.GetChild(0));
+		if (!column) {
+			return std::nullopt;
+		}
+		return "(" + column->sql + (type == ExpressionType::OPERATOR_IS_NULL ? " IS NULL)" : " IS NOT NULL)");
+	}
+	case ExpressionType::COMPARE_IN:
+	case ExpressionType::COMPARE_NOT_IN: {
+		auto column = GetPushableColumn(filter, expr.GetChild(0));
+		if (!column) {
+			return std::nullopt;
+		}
+		std::string list;
+		for (idx_t i = 1; i < expr.GetChildCount(); i++) {
+			auto constant = PushableConstant(expr.GetChild(i), *column);
+			if (!constant) {
+				return std::nullopt;
+			}
+			list += (i == 1 ? "" : ", ") + *constant;
+		}
+		return "(" + column->sql + (type == ExpressionType::COMPARE_IN ? " IN (" : " NOT IN (") + list + "))";
+	}
+	case ExpressionType::COMPARE_BETWEEN: {
+		auto column = GetPushableColumn(filter, expr.GetChild(0));
+		if (!column) {
+			return std::nullopt;
+		}
+		auto lower = PushableConstant(expr.GetChild(1), *column);
+		auto upper = PushableConstant(expr.GetChild(2), *column);
+		if (!lower || !upper) {
+			return std::nullopt;
+		}
+		return "(" + OrderedColumn(*column) + " BETWEEN " + *lower + " AND " + *upper + ")";
+	}
+	case ExpressionType::OPERATOR_NOT: {
+		auto child = TransformFilter(filter, expr.GetChild(0));
+		if (!child) {
+			return std::nullopt;
+		}
+		return "(NOT " + *child + ")";
+	}
+	default:
+		break;
+	}
+	if (expr.GetChildCount() != 2) {
+		return std::nullopt;
+	}
+	bool flip = false;
+	auto column = GetPushableColumn(filter, expr.GetChild(0));
+	auto constant_expr = expr.GetChild(1);
+	if (!column) {
+		column = GetPushableColumn(filter, expr.GetChild(1));
+		constant_expr = expr.GetChild(0);
+		flip = true;
+	}
+	auto op = ComparisonOperator(type, flip);
+	if (!column || !op) {
+		return std::nullopt;
+	}
+	auto constant = PushableConstant(constant_expr, *column);
+	if (!constant) {
+		return std::nullopt;
+	}
+	bool ordered = type != ExpressionType::COMPARE_EQUAL && type != ExpressionType::COMPARE_NOTEQUAL &&
+	               type != ExpressionType::COMPARE_DISTINCT_FROM && type != ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+	return "(" + (ordered ? OrderedColumn(*column) : column->sql) + " " + op + " " + *constant + ")";
+}
+
+} // namespace
+
+//! Whether the pushed condition is exactly the predicate: the bounds of a BETWEEN can be exclusive, which the API does
+//! not tell, so it is pushed as an inclusive BETWEEN and DuckDB applies the predicate again
+bool IsExactlyPushed(const Expression &expr) {
+	if (expr.GetType() == ExpressionType::COMPARE_BETWEEN) {
+		return false;
+	}
+	for (idx_t c = 0; c < expr.GetChildCount(); c++) {
+		if (!IsExactlyPushed(expr.GetChild(c))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void PostgresScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
+	auto &bind = input.GetBindData<PgScanBindData>();
+	if (bind.table_name.empty() || !BooleanSetting(input.GetContext(), "pg_enable_filter_pushdown", true)) {
+		return;
+	}
+	FilterContext filter {bind, input};
+	auto add_condition = [&](std::string condition) {
+		for (auto &existing : bind.conditions) {
+			if (existing == condition) {
+				return;
+			}
+		}
+		bind.conditions.push_back(std::move(condition));
+	};
+	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+		auto expr = input.GetFilter(i);
+		// a part of a conjunction narrows the rows as well, the predicate is accepted when every part is pushed
+		bool complete = true;
+		if (expr.GetType() == ExpressionType::CONJUNCTION_AND) {
+			for (idx_t c = 0; c < expr.GetChildCount(); c++) {
+				auto condition = TransformFilter(filter, expr.GetChild(c));
+				if (condition) {
+					add_condition(std::move(*condition));
+				} else {
+					complete = false;
+				}
+			}
+		} else {
+			auto condition = TransformFilter(filter, expr);
+			if (condition) {
+				add_condition(std::move(*condition));
+			} else {
+				complete = false;
+			}
+		}
+		if (complete && IsExactlyPushed(expr)) {
+			input.Accept(i);
+		}
+	}
+}
+
+} // namespace postgres_scanner
