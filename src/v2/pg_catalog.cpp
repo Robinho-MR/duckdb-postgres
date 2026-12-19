@@ -1822,8 +1822,8 @@ PgDatabase::PgDatabase(VirtualCatalog::AttachInput &input)
 		auto connection = pool->Acquire();
 		version = connection->GetPostgresVersion(&context);
 	}
-	parallel_scans_supported = BooleanSetting(context, "pg_use_ctid_scan", true) && !UseTextProtocol(context) &&
-	                           GetQueryMode(context) != PgQueryMode::PLAIN_QUERY_BINARY && version.major_v >= 14;
+	parallel_scans_supported =
+	    BooleanSetting(context, "pg_use_ctid_scan", true) && !UseTextProtocol(context) && version.major_v >= 14;
 	if (version.type_v != PostgresInstanceType::REDSHIFT) {
 		// Redshift speaks a different SQL dialect
 		input.EnableQueryPushdown();
@@ -2055,6 +2055,16 @@ void PgDatabase::PushdownQuery(QueryPushdownInput &input) {
 PgDatabase *PgDatabase::Find(Context &context, const std::string &database_name) {
 	auto database = VirtualCatalog::FindDatabase(context, POSTGRES_CATALOG_TYPE, database_name);
 	return database ? &database->Cast<PgDatabase>() : nullptr;
+}
+
+void PgTransaction::CheckExecutionWithoutTransaction() {
+	if (started) {
+		ThrowError(ErrorCode::INVALID,
+		           "Execution without a Transaction is not possible if a Transaction already started");
+	}
+	if (read_only) {
+		ThrowError(ErrorCode::INVALID, "Execution without a Transaction is not possible in Read Only Mode");
+	}
 }
 
 PgTransaction &PgDatabase::GetTransaction(Context &context, const std::string &database_name, bool modifies) {

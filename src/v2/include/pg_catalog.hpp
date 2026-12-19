@@ -171,6 +171,8 @@ public:
 	bool IsReadOnly() const {
 		return read_only;
 	}
+	//! Refuses a query outside the transaction while the transaction is open or read-only, as the original does
+	void CheckExecutionWithoutTransaction();
 
 private:
 	void LoadTypes(Context &context);
@@ -303,6 +305,8 @@ public:
 	void PushdownRemoteQuery(QueryPushdownInput &input);
 	//! Whether the database orders strings by their bytes, as DuckDB does
 	bool HasBinaryCollation(Context &context);
+	//! Whether the server maps the case of all characters, as DuckDB does
+	bool HasUnicodeCaseMapping(Context &context);
 	//! Whether plain scans of a table run as parallel ctid scans, as the settings at attach time say
 	bool ParallelScansSupported() const {
 		return parallel_scans_supported;
@@ -321,6 +325,9 @@ public:
 	static PgDatabase *Find(Context &context, const std::string &database_name);
 
 private:
+	void CheckCollation(Context &context);
+
+private:
 	std::string name;
 	std::string attach_path;
 	std::string connection_string;
@@ -337,6 +344,7 @@ private:
 	bool collation_checked = false;
 	bool parallel_scans_supported = false;
 	bool binary_collation = false;
+	bool unicode_case_mapping = false;
 };
 
 //! The scan function of the tables, built per database

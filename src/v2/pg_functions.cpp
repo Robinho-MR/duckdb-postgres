@@ -249,6 +249,7 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 		} else if (bind.use_transaction) {
 			guard = PgDatabase::GetTransaction(context, bind.database_name, false).LockConnection(&context, connection);
 		} else {
+			PgDatabase::GetTransaction(context, bind.database_name, false).CheckExecutionWithoutTransaction();
 			own_connection = database->GetPool().Acquire();
 			connection = &own_connection.GetConnection();
 		}

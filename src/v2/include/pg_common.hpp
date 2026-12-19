@@ -42,6 +42,8 @@ enum class ErrorCode : int {
 	PERMISSION = 7003,
 	INTERNAL = 8001,
 	INTERRUPT = 8003,
+	//! DuckDB's "Invalid Error", which the original raises for the errors of the server
+	INVALID = 8005,
 };
 
 [[noreturn]] void ThrowError(ErrorCode code, const std::string &message);

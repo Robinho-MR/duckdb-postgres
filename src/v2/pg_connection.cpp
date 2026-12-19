@@ -167,7 +167,7 @@ void PGConnection::ThrowResultError(PGresult *result, const std::string &prefix)
 	if (result) {
 		PQclear(result);
 	}
-	ThrowError(ErrorCode::INVALID_INPUT, message);
+	ThrowError(ErrorCode::INVALID, message);
 }
 
 static int64_t CurrentTimeMillis() {
@@ -607,7 +607,7 @@ std::unique_ptr<PGResult> PGConnection::Query(Context *context, const std::strin
 	std::string error;
 	auto result = TryQuery(context, query, &error);
 	if (!result) {
-		ThrowError(ErrorCode::INVALID_INPUT, error);
+		ThrowError(ErrorCode::INVALID, error);
 	}
 	return result;
 }
@@ -627,7 +627,7 @@ std::vector<std::unique_ptr<PGResult>> PGConnection::ExecuteQueries(Context *con
 	std::lock_guard<std::mutex> guard(connection_lock);
 	PrepareForCommand(context);
 	if (!PQsendQuery(GetConn(), queries.c_str())) {
-		ThrowError(ErrorCode::INVALID_INPUT, "Failed to execute query: " + std::string(PQerrorMessage(connection)));
+		ThrowError(ErrorCode::INVALID, "Failed to execute query: " + std::string(PQerrorMessage(connection)));
 	}
 	std::vector<std::unique_ptr<PGResult>> results;
 	std::string error_message;
@@ -656,7 +656,7 @@ std::vector<std::unique_ptr<PGResult>> PGConnection::ExecuteQueries(Context *con
 	}
 	LogQuery(context, queries, start_time);
 	if (!error_message.empty()) {
-		ThrowError(ErrorCode::INVALID_INPUT, error_message);
+		ThrowError(ErrorCode::INVALID, error_message);
 	}
 	return results;
 }
@@ -690,17 +690,10 @@ std::unique_ptr<PGResult> PGConnection::QueryParams(Context *context, const std:
 
 std::unique_ptr<PGResult> PGConnection::Describe(Context *context, const std::string &query) {
 	PrintQuery("PREPARE <unnamed>: " + query);
-	auto start_time = CurrentTimeMillis();
 	std::lock_guard<std::mutex> guard(connection_lock);
 	PrepareForCommand(context);
-	PGresult *result;
-	try {
-		result = PQsendPrepare(GetConn(), "", query.c_str(), 0, nullptr) ? GetLastResult(context) : nullptr;
-	} catch (...) {
-		LogQuery(context, query, start_time);
-		throw;
-	}
-	LogQuery(context, query, start_time);
+	// as in the original, only the execution of a query is logged, not its preparation
+	auto result = PQsendPrepare(GetConn(), "", query.c_str(), 0, nullptr) ? GetLastResult(context) : nullptr;
 	if (!result || PQresultStatus(result) != PGRES_COMMAND_OK) {
 		ThrowResultError(result, "Failed to prepare query: ");
 	}
@@ -729,7 +722,7 @@ void PGConnection::BeginStream(Context *context, const std::string &query, int r
 	}
 	LogQuery(context, query, start_time);
 	if (!sent) {
-		ThrowError(ErrorCode::INVALID_INPUT, "Failed to execute query: " + std::string(PQerrorMessage(conn)));
+		ThrowError(ErrorCode::INVALID, "Failed to execute query: " + std::string(PQerrorMessage(conn)));
 	}
 	if (!PQsetChunkedRowsMode(conn, STREAM_CHUNK_ROWS)) {
 		std::string error = PQerrorMessage(conn);
@@ -774,7 +767,7 @@ std::unique_ptr<PGResult> PGConnection::NextChunk(Context *context) {
 		PQclear(res);
 		WaitState state(context);
 		DiscardResults(state);
-		ThrowError(ErrorCode::INVALID_INPUT, message);
+		ThrowError(ErrorCode::INVALID, message);
 	}
 }
 

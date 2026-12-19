@@ -587,6 +587,8 @@ struct Relation {
 
 struct SelectScope {
 	std::vector<Relation> relations;
+	//! The columns joined with USING or NATURAL: an unqualified reference is the column of the first relation
+	std::vector<std::string> using_columns;
 	//! The select list of the SELECT, for its aliases
 	const std::vector<JSONValue> *select_list = nullptr;
 };
@@ -652,22 +654,187 @@ private:
 			auto children = SetOperationChildren(node);
 			return children.empty() ? nullptr : LeftmostSelect(*children[0]);
 		}
+		if (type == "RECURSIVE_CTE_NODE") {
+			auto left = node.Get("left");
+			return left ? LeftmostSelect(*left) : nullptr;
+		}
 		return nullptr;
 	}
 
-	std::string WriteQueryNode(const JSONValue &node) {
+	//===--------------------------------------------------------------------===//
+	// Common table expressions
+	//===--------------------------------------------------------------------===//
+	static const JSONValue *CTEQueryNode(const JSONValue &cte) {
+		auto node = cte.Get("query_node");
+		if (node && node->kind == JSONValue::Kind::OBJECT) {
+			return node;
+		}
+		auto query = cte.Get("query");
+		node = query ? query->Get("node") : nullptr;
+		return node && node->kind == JSONValue::Kind::OBJECT ? node : nullptr;
+	}
+
+	//! The CTE a table name without schema refers to, nullptr when it refers to no visible CTE
+	const Relation *FindCTE(const std::string &name) const {
+		for (idx_t i = cte_scopes.size(); i > 0; i--) {
+			auto &scope = cte_scopes[i - 1];
+			for (idx_t k = scope.size(); k > 0; k--) {
+				if (CIEquals(scope[k - 1].binding, name)) {
+					return &scope[k - 1];
+				}
+			}
+		}
+		return nullptr;
+	}
+
+	//! The relation a query produces: its columns with their names and types, as far as they are known
+	Relation QueryRelation(const JSONValue &node) {
+		Relation relation;
+		auto leftmost = LeftmostSelect(node);
+		if (!leftmost) {
+			relation.known = false;
+			return relation;
+		}
+		auto entry = select_columns.find(leftmost);
+		if (entry == select_columns.end() || !entry->second.second) {
+			relation.known = false;
+			return relation;
+		}
+		relation.columns = entry->second.first;
+		if (leftmost != &node) {
+			// the types of a set operation are the common types of its inputs
+			for (auto &column : relation.columns) {
+				column.second = PType();
+			}
+		}
+		return relation;
+	}
+
+	static void ApplyAliases(const std::vector<JSONValue> &aliases, Relation &relation) {
+		for (idx_t i = 0; i < aliases.size() && i < relation.columns.size(); i++) {
+			relation.columns[i].first = aliases[i].text;
+		}
+	}
+
+	//! Writes the WITH clause of a query node, and makes its CTEs visible: returns whether it did
+	bool WriteCTEMap(const JSONValue &node, std::string &result) {
 		auto cte_map = node.Get("cte_map");
-		if (cte_map && !cte_map->GetItems("map").empty()) {
-			Decline("common table expressions");
+		if (!cte_map || cte_map->GetItems("map").empty()) {
+			return false;
 		}
+		if (!cte_map->GetItems("macros").empty()) {
+			Decline("a CTE macro");
+		}
+		auto &entries = cte_map->GetItems("map");
+		bool has_recursive = false;
+		for (auto &entry : entries) {
+			auto value = entry.Get("value");
+			auto query = value ? CTEQueryNode(*value) : nullptr;
+			if (!query) {
+				Decline("a CTE without query");
+			}
+			has_recursive = has_recursive || query->GetString("type") == "RECURSIVE_CTE_NODE";
+		}
+		cte_scopes.emplace_back();
+		result = has_recursive ? "WITH RECURSIVE " : "WITH ";
+		for (idx_t i = 0; i < entries.size(); i++) {
+			auto &entry = entries[i];
+			auto name = entry.GetString("key");
+			auto &value = *entry.Get("value");
+			auto &query = *CTEQueryNode(value);
+			if (name.empty()) {
+				Decline("a CTE without name");
+			}
+			if (!value.GetItems("key_targets").empty() || !value.GetItems("payload_aggregates").empty() ||
+			    !query.GetItems("key_targets").empty()) {
+				Decline("a CTE with USING KEY");
+			}
+			auto materialized = value.GetString("materialized");
+			std::string materialize;
+			if (materialized == "CTE_MATERIALIZE_ALWAYS") {
+				materialize = "MATERIALIZED ";
+			} else if (materialized == "CTE_MATERIALIZE_NEVER") {
+				materialize = "NOT MATERIALIZED ";
+			} else if (!materialized.empty() && materialized != "CTE_MATERIALIZE_DEFAULT") {
+				Decline("a CTE materialized as " + materialized);
+			}
+			auto &aliases = value.GetItems("aliases");
+			std::string body;
+			Relation relation;
+			if (query.GetString("type") == "RECURSIVE_CTE_NODE") {
+				body = WriteRecursiveCTENode(query, name, aliases, relation);
+			} else {
+				body = WriteQueryNode(query);
+				relation = QueryRelation(query);
+				ApplyAliases(aliases, relation);
+				relation.binding = name;
+				cte_scopes.back().push_back(relation);
+			}
+			result += (i > 0 ? ", " : "") + pgutil::WriteIdentifier(name);
+			if (!aliases.empty()) {
+				result += " (";
+				for (idx_t k = 0; k < aliases.size(); k++) {
+					result += (k > 0 ? ", " : "") + pgutil::WriteIdentifier(aliases[k].text);
+				}
+				result += ")";
+			}
+			result += " AS " + materialize + "(" + body + ")";
+		}
+		result += " ";
+		return true;
+	}
+
+	//! A recursive CTE: its name is visible in its recursive part, with the columns of its first part
+	std::string WriteRecursiveCTENode(const JSONValue &node, const std::string &name,
+	                                  const std::vector<JSONValue> &aliases, Relation &relation) {
+		auto left = node.Get("left");
+		auto right = node.Get("right");
+		if (!left || !right) {
+			Decline("a recursive CTE without two parts");
+		}
+		if (!node.GetItems("modifiers").empty()) {
+			Decline("a recursive CTE with modifiers");
+		}
+		auto union_all = node.Get("union_all");
+		auto result = "(" + WriteQueryNode(*left) + ")";
+		relation = QueryRelation(*left);
+		ApplyAliases(aliases, relation);
+		ApplyAliases(node.GetItems("aliases"), relation);
+		relation.binding = name;
+		if (!relation.known) {
+			Decline("a recursive CTE whose columns are not known");
+		}
+		cte_scopes.back().push_back(relation);
+		result += union_all && union_all->boolean ? " UNION ALL " : " UNION ";
+		MarkPositional(*right);
+		result += "(" + WriteQueryNode(*right) + ")";
+		return result;
+	}
+
+	//! The columns of a later input of a set operation take their names from the first input
+	void MarkPositional(const JSONValue &node) {
+		auto leftmost = LeftmostSelect(node);
+		if (leftmost) {
+			positional_nodes.insert(leftmost);
+		}
+	}
+
+	std::string WriteQueryNode(const JSONValue &node) {
+		std::string with;
+		bool has_ctes = WriteCTEMap(node, with);
 		auto type = node.GetString("type");
+		std::string result;
 		if (type == "SELECT_NODE") {
-			return WriteSelectNode(node);
+			result = WriteSelectNode(node);
+		} else if (type == "SET_OPERATION_NODE") {
+			result = WriteSetOperationNode(node);
+		} else {
+			Decline("a query node of type " + type);
 		}
-		if (type == "SET_OPERATION_NODE") {
-			return WriteSetOperationNode(node);
+		if (has_ctes) {
+			cte_scopes.pop_back();
 		}
-		Decline("a query node of type " + type);
+		return with + result;
 	}
 
 	std::string WriteSetOperationNode(const JSONValue &node) {
@@ -689,6 +856,9 @@ private:
 		for (idx_t i = 0; i < children.size(); i++) {
 			if (i > 0) {
 				result += op;
+			}
+			if (i > 0) {
+				MarkPositional(*children[i]);
 			}
 			result += "(" + WriteQueryNode(*children[i]) + ")";
 		}
@@ -788,7 +958,8 @@ private:
 			auto alias = expr.GetString("alias");
 			if (!alias.empty()) {
 				result += " AS " + pgutil::WriteIdentifier(alias);
-			} else if (expression_class != "STAR" && expression_class != "COLUMN_REF") {
+			} else if (expression_class != "STAR" && expression_class != "COLUMN_REF" &&
+			           positional_nodes.count(&node) == 0) {
 				// name the column the way DuckDB does
 				auto column_name = use_result_types ? result_names[i] : ExpressionName(expr);
 				result += " AS " + pgutil::WriteIdentifier(ColumnAlias(column_name, i));
@@ -798,11 +969,21 @@ private:
 		for (auto &expr : select_list) {
 			item_types.push_back(IsStar(expr) ? PType() : InferType(expr));
 		}
+		CollectSelectColumns(node, select_list, item_types);
 		if (!from.empty()) {
 			result += " FROM " + from;
 		}
 		auto where = node.Get("where_clause");
 		if (where && where->kind != JSONValue::Kind::NUL) {
+			for (auto &expr : select_list) {
+				auto alias = expr.GetString("alias");
+				bool same_column = expr.GetString("class") == "COLUMN_REF" &&
+				                   expr.GetItems("column_names").size() == 1 && CIEquals(ColumnName(expr), alias);
+				if (!alias.empty() && !same_column && ReferencesName(*where, alias)) {
+					// whether DuckDB binds the name to the alias or to a column is only known after binding
+					Decline("a WHERE clause that references the alias " + alias);
+				}
+			}
 			result += " WHERE " + WriteExpression(*where);
 		}
 		auto &groups = node.GetItems("group_expressions");
@@ -840,6 +1021,81 @@ private:
 		result += WriteResultModifiers(node);
 		scopes.pop_back();
 		return result;
+	}
+
+	//! The columns a star expands to, false when they are not known
+	bool ExpandStar(const JSONValue &star, std::vector<std::pair<std::string, PType>> &columns) {
+		auto relation_name = star.GetString("relation_name");
+		for (auto &member : star.members) {
+			bool empty = member.second.kind == JSONValue::Kind::NUL ||
+			             (member.second.kind == JSONValue::Kind::ARRAY && member.second.items.empty()) ||
+			             (member.second.kind == JSONValue::Kind::OBJECT && member.second.members.empty()) ||
+			             (member.second.kind == JSONValue::Kind::BOOLEAN && !member.second.boolean);
+			if (member.first != "class" && member.first != "type" && member.first != "relation_name" &&
+			    member.first != "alias" && member.first != "query_location" &&
+			    member.first != "query_location_length" && !empty) {
+				return false;
+			}
+		}
+		bool found = false;
+		for (auto &relation : scopes.back().relations) {
+			if (!relation_name.empty() && !CIEquals(relation.binding, relation_name)) {
+				continue;
+			}
+			found = true;
+			if (!relation.known) {
+				return false;
+			}
+			if (!relation.columns.empty() || !relation.info) {
+				for (auto &column : relation.columns) {
+					columns.push_back(column);
+				}
+				continue;
+			}
+			for (auto &column : relation.info->columns) {
+				if (column.name != column.pg_name) {
+					return false;
+				}
+				// a column that is read with a cast has another type in Postgres
+				bool same_type = ColumnReadType(column).empty();
+				columns.emplace_back(column.name, same_type ? PType::FromPg(column.type) : PType());
+			}
+		}
+		return found;
+	}
+
+	//! The names and types of the columns a SELECT produces, for the relations that refer to it
+	void CollectSelectColumns(const JSONValue &node, const std::vector<JSONValue> &select_list,
+	                          const std::vector<PType> &item_types) {
+		std::vector<std::pair<std::string, PType>> columns;
+		bool known = true;
+		for (idx_t i = 0; i < select_list.size() && known; i++) {
+			auto &item = select_list[i];
+			if (IsStar(item)) {
+				known = ExpandStar(item, columns);
+				continue;
+			}
+			auto name = item.GetString("alias");
+			if (name.empty() && item.GetString("class") == "COLUMN_REF") {
+				name = ColumnName(item);
+			} else if (name.empty()) {
+				try {
+					name = ExpressionName(item);
+				} catch (NotPushable &) {
+					name = std::string();
+				}
+			}
+			columns.emplace_back(name, item_types[i]);
+		}
+		for (idx_t i = 0; i < columns.size() && known; i++) {
+			for (idx_t k = 0; k < i; k++) {
+				if (!columns[i].first.empty() && CIEquals(columns[i].first, columns[k].first)) {
+					// DuckDB renames duplicate columns of a subquery
+					known = false;
+				}
+			}
+		}
+		select_columns[&node] = std::make_pair(std::move(columns), known);
 	}
 
 	//! The name DuckDB gives the column of an expression without alias, for the simple expressions
@@ -1119,6 +1375,25 @@ private:
 		return select_list.size();
 	}
 
+	//! Whether an expression has an unqualified column reference of the name
+	static bool ReferencesName(const JSONValue &expr, const std::string &name) {
+		if (expr.GetString("class") == "COLUMN_REF") {
+			auto &names = expr.GetItems("column_names");
+			return names.size() == 1 && CIEquals(names[0].text, name);
+		}
+		for (auto &item : expr.items) {
+			if (ReferencesName(item, name)) {
+				return true;
+			}
+		}
+		for (auto &member : expr.members) {
+			if (ReferencesName(member.second, name)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	static std::string ColumnName(const JSONValue &column_ref) {
 		auto &names = column_ref.GetItems("column_names");
 		return names.empty() ? std::string() : names.back().text;
@@ -1198,7 +1473,24 @@ private:
 			}
 			auto type = column_type(column);
 			if (!column.entry && !type.Known()) {
-				Decline("ORDER BY position that cannot be resolved");
+				// a position a star expands to
+				std::vector<std::pair<std::string, PType>> columns;
+				bool known = is_select && select_list && !scopes.empty();
+				for (idx_t i = 0; known && i < select_list->size(); i++) {
+					auto &item = (*select_list)[i];
+					if (IsStar(item)) {
+						known = ExpandStar(item, columns);
+					} else {
+						columns.emplace_back(std::string(), InferType(item));
+					}
+				}
+				if (!known || column.position == 0 || column.position > columns.size()) {
+					Decline("ORDER BY position that cannot be resolved");
+				}
+				type = columns[column.position - 1].second;
+				if (!binary_collation && !type.Known()) {
+					Decline("ORDER BY position that cannot be resolved");
+				}
 			}
 			if (binary_collation || GetStringOrdering(type) == StringOrdering::NONE) {
 				return key;
@@ -1360,6 +1652,23 @@ private:
 			if (at_clause && at_clause->kind != JSONValue::Kind::NUL) {
 				Decline("an AT clause");
 			}
+			auto qualified = ref.Get("qualified_name");
+			bool is_qualified = !ref.GetString("schema_name").empty() || !ref.GetString("catalog_name").empty() ||
+			                    (qualified && qualified->GetItems("path").size() > 1);
+			auto cte = FindCTE(ref.GetString("table_name"));
+			if (cte && is_qualified) {
+				Decline("a table with the name of a CTE");
+			}
+			if (cte) {
+				Relation relation = *cte;
+				auto alias = ref.GetString("alias");
+				if (!alias.empty()) {
+					relation.binding = alias;
+				}
+				ApplyColumnAliases(ref, relation);
+				relations.push_back(std::move(relation));
+				return pgutil::WriteIdentifier(cte->binding) + WriteTableAlias(ref);
+			}
 			auto &info = FindTable(ref);
 			Relation relation;
 			auto alias = ref.GetString("alias");
@@ -1395,12 +1704,21 @@ private:
 			if (!ref.GetString("alias").empty() || !ref.GetItems("column_name_alias").empty()) {
 				Decline("a join with an alias");
 			}
+			if ((join_type == "SEMI" || join_type == "ANTI") && (ref_type == "REGULAR" || ref_type.empty())) {
+				return WriteSemiJoin(ref, *left, *right, join_type == "SEMI", relations);
+			}
+			auto left_start = relations.size();
 			std::string result = "(" + WriteTableRef(*left, false, relations) + " ";
+			auto right_start = relations.size();
 			bool lateral_right = false;
+			bool natural = ref_type == "NATURAL";
 			if (ref_type == "CROSS") {
 				result += "CROSS JOIN ";
 				lateral_right = true;
-			} else if (ref_type == "REGULAR" || ref_type.empty()) {
+			} else if (ref_type == "REGULAR" || ref_type.empty() || natural) {
+				if (natural) {
+					result += "NATURAL ";
+				}
 				if (join_type == "INNER") {
 					result += "INNER JOIN ";
 					lateral_right = true;
@@ -1409,7 +1727,7 @@ private:
 					lateral_right = true;
 				} else if (join_type == "RIGHT") {
 					result += "RIGHT JOIN ";
-				} else if (join_type == "OUTER") {
+				} else if (join_type == "OUTER" || join_type == "FULL") {
 					result += "FULL OUTER JOIN ";
 				} else {
 					Decline("a join of type " + join_type);
@@ -1420,10 +1738,57 @@ private:
 			result += WriteTableRef(*right, lateral_right, relations);
 			auto condition = ref.Get("condition");
 			auto &using_columns = ref.GetItems("using_columns");
+			if (natural) {
+				if (condition && condition->kind != JSONValue::Kind::NUL) {
+					Decline("a NATURAL join with a condition");
+				}
+				// the columns both sides have
+				for (idx_t i = left_start; i < right_start; i++) {
+					for (idx_t k = right_start; k < relations.size(); k++) {
+						if (!relations[i].known || !relations[k].known) {
+							Decline("a NATURAL join of relations whose columns are not known");
+						}
+					}
+				}
+				auto names = [&](idx_t start, idx_t end) {
+					std::vector<std::string> result;
+					for (idx_t i = start; i < end; i++) {
+						if (!relations[i].columns.empty() || !relations[i].info) {
+							for (auto &column : relations[i].columns) {
+								result.push_back(column.first);
+							}
+						} else {
+							for (auto &column : relations[i].info->columns) {
+								result.push_back(column.name);
+							}
+						}
+					}
+					return result;
+				};
+				auto left_names = names(left_start, right_start);
+				auto right_names = names(right_start, relations.size());
+				for (auto &name : left_names) {
+					for (auto &other : right_names) {
+						if (CIEquals(name, other)) {
+							scopes.back().using_columns.push_back(name);
+						}
+					}
+				}
+				return result + ")";
+			}
 			if (condition && condition->kind != JSONValue::Kind::NUL) {
 				result += " ON " + WriteExpression(*condition);
 			} else if (!using_columns.empty()) {
-				Decline("a join with USING");
+				if (join_type != "INNER" && join_type != "LEFT") {
+					// the merged column of a RIGHT or FULL join is not the column of the left side
+					Decline("a " + join_type + " join with USING");
+				}
+				result += " USING (";
+				for (idx_t i = 0; i < using_columns.size(); i++) {
+					result += (i > 0 ? ", " : "") + pgutil::WriteIdentifier(using_columns[i].text);
+					scopes.back().using_columns.push_back(using_columns[i].text);
+				}
+				result += ")";
 			} else if (ref_type != "CROSS") {
 				result += " ON TRUE";
 			}
@@ -1441,39 +1806,8 @@ private:
 			auto saved_scopes_size = scopes.size();
 			result += WriteQueryNode(*node) + ")";
 			(void)saved_scopes_size;
-			Relation relation;
+			Relation relation = QueryRelation(*node);
 			relation.binding = alias;
-			auto leftmost = LeftmostSelect(*node);
-			if (!leftmost) {
-				relation.known = false;
-			} else {
-				auto types_entry = select_types.find(leftmost);
-				bool is_set_operation = leftmost != node;
-				idx_t item_index = 0;
-				for (auto &item : leftmost->GetItems("select_list")) {
-					PType item_type;
-					if (!is_set_operation && types_entry != select_types.end() &&
-					    item_index < types_entry->second.size()) {
-						item_type = types_entry->second[item_index];
-					}
-					item_index++;
-					if (IsStar(item)) {
-						relation.known = false;
-						break;
-					}
-					auto name = item.GetString("alias");
-					if (name.empty() && item.GetString("class") == "COLUMN_REF") {
-						name = ColumnName(item);
-					} else if (name.empty()) {
-						try {
-							name = ExpressionName(item);
-						} catch (NotPushable &) {
-							name = std::string();
-						}
-					}
-					relation.columns.emplace_back(name, item_type);
-				}
-			}
 			ApplyColumnAliases(ref, relation);
 			if (alias.empty()) {
 				// older Postgres versions require an alias for every subquery
@@ -1488,7 +1822,188 @@ private:
 			relations.push_back(std::move(relation));
 			return result + WriteTableAlias(ref);
 		}
+		if (type == "EXPRESSION_LIST") {
+			return WriteValuesList(ref, relations);
+		}
+		if (type == "TABLE_FUNCTION") {
+			return WriteTableFunction(ref, lateral, relations);
+		}
 		Decline("a table reference of type " + type);
+	}
+
+	//! A SEMI / ANTI join filters its left side, which keeps the name it is bound to
+	std::string WriteSemiJoin(const JSONValue &ref, const JSONValue &left, const JSONValue &right, bool semi,
+	                          std::vector<Relation> &relations) {
+		auto condition = ref.Get("condition");
+		if (!condition || condition->kind == JSONValue::Kind::NUL || !ref.GetItems("using_columns").empty()) {
+			Decline("a SEMI / ANTI join without condition");
+		}
+		if (!left.GetItems("column_name_alias").empty()) {
+			Decline("a SEMI / ANTI join with column aliases");
+		}
+		auto alias = left.GetString("alias");
+		auto left_type = left.GetString("type");
+		if (alias.empty() && left_type != "BASE_TABLE") {
+			Decline("a SEMI / ANTI join of an unnamed relation");
+		}
+		auto left_start = relations.size();
+		auto result = "(SELECT * FROM " + WriteTableRef(left, false, relations) + " WHERE ";
+		if (relations.size() != left_start + 1) {
+			Decline("a SEMI / ANTI join of a join");
+		}
+		auto binding = relations.back().binding;
+		result += semi ? "EXISTS" : "NOT EXISTS";
+		result += " (SELECT 1 FROM " + WriteTableRef(right, true, relations) + " WHERE " + WriteExpression(*condition) +
+		          ")) AS " + pgutil::WriteIdentifier(binding);
+		// the right side is visible in the condition only
+		relations.resize(left_start + 1);
+		return result + WriteTableAlias(ref);
+	}
+
+	std::string WriteValuesList(const JSONValue &ref, std::vector<Relation> &relations) {
+		auto &rows = ref.GetItems("values");
+		if (rows.empty() || rows[0].items.empty()) {
+			Decline("an empty VALUES list");
+		}
+		auto column_count = rows[0].items.size();
+		std::vector<PType> types(column_count, PType(LogicalTypeId::SQLNULL));
+		std::string result = "(VALUES ";
+		for (idx_t row = 0; row < rows.size(); row++) {
+			auto &values = rows[row].items;
+			if (values.size() != column_count) {
+				Decline("VALUES rows of different lengths");
+			}
+			result += (row > 0 ? ", (" : "(") + WriteExpressionList(values) + ")";
+			for (idx_t col = 0; col < column_count; col++) {
+				auto type = InferType(values[col]);
+				if (type.id == LogicalTypeId::SQLNULL) {
+					continue;
+				}
+				if (types[col].id == LogicalTypeId::SQLNULL) {
+					types[col] = type;
+				} else if (types[col] != type) {
+					types[col] = PType();
+				}
+			}
+		}
+		result += ")";
+		for (auto &type : types) {
+			if (!type.Known() || type.id == LogicalTypeId::SQLNULL) {
+				// Postgres types the column from its values, which DuckDB may do differently
+				Decline("a VALUES column whose type cannot be determined");
+			}
+		}
+		// name the relation and its columns the way DuckDB does (Postgres names the columns column1, ...)
+		auto alias = ref.GetString("alias");
+		Relation relation;
+		relation.binding = alias.empty() ? std::string("valueslist") : alias;
+		auto &expected_names = ref.GetItems("expected_names");
+		auto &column_aliases = ref.GetItems("column_name_alias");
+		result += " AS " + pgutil::WriteIdentifier(relation.binding) + "(";
+		for (idx_t col = 0; col < column_count; col++) {
+			std::string name;
+			if (col < column_aliases.size()) {
+				name = column_aliases[col].text;
+			} else if (col < expected_names.size()) {
+				name = expected_names[col].text;
+			} else {
+				name = "col" + std::to_string(col);
+			}
+			result += (col > 0 ? ", " : "") + pgutil::WriteIdentifier(name);
+			relation.columns.emplace_back(name, types[col]);
+		}
+		relations.push_back(std::move(relation));
+		return result + ")";
+	}
+
+	std::string WriteTableFunction(const JSONValue &ref, bool lateral, std::vector<Relation> &relations) {
+		auto function = ref.Get("function");
+		if (!function || function->GetString("class") != "FUNCTION") {
+			Decline("a table function that is not a function call");
+		}
+		auto qualified = function->Get("qualified_name");
+		if (!function->GetString("schema").empty() || !function->GetString("catalog").empty() ||
+		    (qualified && qualified->GetItems("path").size() > 1)) {
+			Decline("a qualified table function");
+		}
+		auto name = FunctionName(*function);
+		auto arguments = Arguments(*function);
+		std::vector<PType> types;
+		bool integers = !arguments.empty();
+		for (auto argument : arguments) {
+			types.push_back(InferType(*argument));
+			integers = integers && IsIntegerType(types.back()) && types.back().id != LogicalTypeId::HUGEINT;
+		}
+		auto bigint = [&](idx_t i) {
+			return "CAST(" + WriteExpression(*arguments[i]) + " AS BIGINT)";
+		};
+		std::string result = lateral ? "LATERAL " : "";
+		PType column_type(LogicalTypeId::BIGINT);
+		if (name == "range" && integers && arguments.size() <= 3) {
+			// DuckDB's range excludes the upper bound
+			int64_t step = 1;
+			if (arguments.size() == 3) {
+				Constant constant;
+				if (!TryGetConstant(*arguments[2], constant) || constant.is_null) {
+					Decline("a range with a step that is not a constant");
+				}
+				step = std::strtoll(constant.text.c_str(), nullptr, 10);
+				if (step == 0) {
+					Decline("a range with a zero step");
+				}
+			}
+			auto start = arguments.size() == 1 ? std::string("CAST(0 AS BIGINT)") : bigint(0);
+			auto end = arguments.size() == 1 ? bigint(0) : bigint(1);
+			result += "generate_series(" + start + ", " + end + (step > 0 ? " - 1" : " + 1");
+			result += arguments.size() == 3 ? ", " + bigint(2) + ")" : ")";
+		} else if (name == "generate_series" && integers && (arguments.size() == 2 || arguments.size() == 3)) {
+			if (arguments.size() == 3) {
+				Constant constant;
+				if (!TryGetConstant(*arguments[2], constant) || constant.is_null ||
+				    std::strtoll(constant.text.c_str(), nullptr, 10) == 0) {
+					Decline("a generate_series with a step that is not a non-zero constant");
+				}
+			}
+			result += "generate_series(" + bigint(0) + ", " + bigint(1) +
+			          (arguments.size() == 3 ? ", " + bigint(2) : "") + ")";
+		} else if (name == "generate_series" && arguments.size() == 3 && types[0].id == LogicalTypeId::TIMESTAMP &&
+		           types[1].id == LogicalTypeId::TIMESTAMP && types[2].id == LogicalTypeId::INTERVAL) {
+			result += "generate_series(" + WriteArgumentList(arguments) + ")";
+			column_type = PType(LogicalTypeId::TIMESTAMP);
+		} else {
+			Decline("the table function " + name);
+		}
+		auto ordinality = ref.GetString("with_ordinality");
+		bool with_ordinality = ordinality == "WITH_ORDINALITY";
+		if (with_ordinality) {
+			result += " WITH ORDINALITY";
+		} else if (!ordinality.empty() && ordinality != "WITHOUT_ORDINALITY") {
+			Decline("the ordinality " + ordinality);
+		}
+		// a single-column table function is named after the function by default
+		auto alias = ref.GetString("alias");
+		Relation relation;
+		relation.binding = alias.empty() ? name : alias;
+		// as in Postgres, the alias of a single-column function also names its column
+		relation.columns.emplace_back(relation.binding, column_type);
+		if (with_ordinality) {
+			relation.columns.emplace_back("ordinality", PType(LogicalTypeId::BIGINT));
+		}
+		auto &column_aliases = ref.GetItems("column_name_alias");
+		if (column_aliases.size() > relation.columns.size()) {
+			Decline("more column aliases than columns");
+		}
+		ApplyColumnAliases(ref, relation);
+		result += " AS " + pgutil::WriteIdentifier(relation.binding);
+		if (!column_aliases.empty()) {
+			result += "(";
+			for (idx_t i = 0; i < column_aliases.size(); i++) {
+				result += (i > 0 ? ", " : "") + pgutil::WriteIdentifier(column_aliases[i].text);
+			}
+			result += ")";
+		}
+		relations.push_back(std::move(relation));
+		return result;
 	}
 
 	//===--------------------------------------------------------------------===//
@@ -1549,6 +2064,10 @@ private:
 	static bool ResolveInScope(const SelectScope &scope, const std::string &name, ResolvedColumn &result) {
 		idx_t matches = 0;
 		bool unknown = false;
+		bool is_using_column = false;
+		for (auto &column : scope.using_columns) {
+			is_using_column = is_using_column || CIEquals(column, name);
+		}
 		for (auto &relation : scope.relations) {
 			if (!relation.known) {
 				unknown = true;
@@ -1557,8 +2076,13 @@ private:
 			ResolvedColumn candidate;
 			if (FindRelationColumn(relation, name, candidate)) {
 				matches++;
-				result = candidate;
+				if (matches == 1 || !is_using_column) {
+					result = candidate;
+				}
 			}
+		}
+		if (matches > 1 && is_using_column) {
+			matches = 1;
 		}
 		if (matches > 1) {
 			Decline("the ambiguous column " + name);
@@ -1972,7 +2496,60 @@ private:
 			}
 			return CastConstant(value, target, result);
 		}
+		if (expression_class == "FUNCTION") {
+			return TryGetIntervalConstant(expr, result);
+		}
 		return false;
+	}
+
+	//! An interval literal such as INTERVAL 2 DAY, which the parser writes as to_days(2)
+	bool TryGetIntervalConstant(const JSONValue &expr, Constant &result) {
+		static const std::map<std::string, std::string> UNITS = {{"to_years", "years"},
+		                                                         {"to_months", "months"},
+		                                                         {"to_weeks", "weeks"},
+		                                                         {"to_days", "days"},
+		                                                         {"to_hours", "hours"},
+		                                                         {"to_minutes", "minutes"},
+		                                                         {"to_seconds", "seconds"},
+		                                                         {"to_milliseconds", "milliseconds"},
+		                                                         {"to_microseconds", "microseconds"}};
+		auto unit = UNITS.find(FunctionName(expr));
+		auto qualified = expr.Get("qualified_name");
+		if (unit == UNITS.end() || !expr.GetString("schema").empty() ||
+		    (qualified && qualified->GetItems("path").size() > 1)) {
+			return false;
+		}
+		auto child_of = [](const JSONValue &node, const std::string &class_name) -> const JSONValue * {
+			if (node.GetString("class") != class_name) {
+				return nullptr;
+			}
+			if (class_name == "CAST") {
+				return node.Get("child");
+			}
+			auto &arguments = node.GetItems("arguments");
+			return arguments.size() == 1 ? arguments[0].Get("expression") : nullptr;
+		};
+		auto argument = child_of(expr, "FUNCTION");
+		if (!argument) {
+			return false;
+		}
+		// integer units take CAST(trunc(CAST(n AS DOUBLE)) AS INTEGER)
+		auto trunc = child_of(*argument, "CAST");
+		if (trunc && FunctionName(*trunc) == "trunc") {
+			auto inner = child_of(*trunc, "FUNCTION");
+			auto literal = inner ? child_of(*inner, "CAST") : nullptr;
+			if (!literal) {
+				return false;
+			}
+			argument = literal;
+		}
+		Constant value;
+		if (!TryGetConstant(*argument, value) || value.is_null || !IsIntegerType(value.type)) {
+			return false;
+		}
+		result.type = PType(LogicalTypeId::INTERVAL);
+		result.text = value.text + " " + unit->second;
+		return true;
 	}
 
 	std::string WriteConstant(const Constant &constant) {
@@ -2096,10 +2673,20 @@ private:
 		if (expression_class == "COMPARISON" || expression_class == "CONJUNCTION" || expression_class == "BETWEEN") {
 			return PType(LogicalTypeId::BOOLEAN);
 		}
+		if (expression_class == "SUBQUERY") {
+			auto subquery_type = expr.GetString("subquery_type");
+			if (subquery_type != "SCALAR") {
+				return PType(LogicalTypeId::BOOLEAN);
+			}
+			return ScalarSubqueryType(expr);
+		}
 		if (expression_class == "OPERATOR") {
 			if (type == "OPERATOR_IS_NULL" || type == "OPERATOR_IS_NOT_NULL" || type == "OPERATOR_NOT" ||
 			    type == "COMPARE_IN" || type == "COMPARE_NOT_IN") {
 				return PType(LogicalTypeId::BOOLEAN);
+			}
+			if (type == "GROUPING_FUNCTION") {
+				return PType(LogicalTypeId::BIGINT);
 			}
 			if (type == "OPERATOR_COALESCE" || type == "OPERATOR_NULLIF") {
 				PType result;
@@ -2141,11 +2728,35 @@ private:
 			}
 			return result;
 		}
-		if (expression_class == "FUNCTION") {
+		if (expression_class == "WINDOW") {
+			auto name = FunctionName(expr);
+			if (name == "row_number" || name == "rank" || name == "dense_rank" || name == "rank_dense" ||
+			    name == "ntile") {
+				return PType(LogicalTypeId::BIGINT);
+			}
+			if (name == "percent_rank" || name == "cume_dist") {
+				return PType(LogicalTypeId::DOUBLE);
+			}
+			if (name == "lead" || name == "lag" || name == "first_value" || name == "last_value" ||
+			    name == "nth_value") {
+				std::vector<const JSONValue *> arguments;
+				try {
+					arguments = WindowArguments(expr);
+				} catch (NotPushable &) {
+					return PType();
+				}
+				if (arguments.empty()) {
+					return PType();
+				}
+				// DuckDB casts the default of lead and lag to the type of the value
+				return InferType(*arguments[0]);
+			}
+		}
+		if (expression_class == "FUNCTION" || expression_class == "WINDOW") {
 			auto name = FunctionName(expr);
 			std::vector<const JSONValue *> arguments;
 			try {
-				arguments = Arguments(expr);
+				arguments = expression_class == "WINDOW" ? WindowArguments(expr) : Arguments(expr);
 			} catch (NotPushable &) {
 				return PType();
 			}
@@ -2158,7 +2769,8 @@ private:
 				return PType(LogicalTypeId::BIGINT);
 			}
 			if (name == "~~" || name == "!~~" || name == "bool_and" || name == "bool_or" || name == "starts_with" ||
-			    name == "prefix") {
+			    name == "prefix" || name == "~~*" || name == "!~~*" || name == "contains" || name == "ends_with" ||
+			    name == "suffix") {
 				return PType(LogicalTypeId::BOOLEAN);
 			}
 			if (name == "||" || name == "concat" || name == "concat_ws" || name == "string_agg" ||
@@ -2189,8 +2801,11 @@ private:
 				}
 				return arg.id == LogicalTypeId::INTERVAL ? arg : PType();
 			}
+			if (name == "regr_count") {
+				return PType(LogicalTypeId::BIGINT);
+			}
 			if (name == "stddev" || name == "variance" || name == "stddev_pop" || name == "stddev_samp" ||
-			    name == "var_pop" || name == "var_samp" || name == "/") {
+			    name == "var_pop" || name == "var_samp" || name == "/" || IsStatisticalAggregate(name)) {
 				return PType(LogicalTypeId::DOUBLE);
 			}
 			if ((name == "+" || name == "-" || name == "*" || name == "%") && arguments.size() == 2) {
@@ -2207,7 +2822,7 @@ private:
 			if (name == "lower" || name == "upper" || name == "lcase" || name == "ucase") {
 				return PType(LogicalTypeId::VARCHAR);
 			}
-			return PType();
+			return InferScalarFunctionType(name, arguments);
 		}
 		return PType();
 	}
@@ -2474,6 +3089,10 @@ private:
 			if (!relation_name.empty()) {
 				return pgutil::WriteIdentifier(relation_name) + ".*";
 			}
+			if (!scopes.empty() && !scopes.back().using_columns.empty()) {
+				// the columns of a join with USING are ordered differently
+				Decline("a * over a join with USING");
+			}
 			return "*";
 		}
 		if (expression_class == "FUNCTION") {
@@ -2558,7 +3177,42 @@ private:
 		if (expression_class == "SUBQUERY") {
 			return WriteSubquery(expr);
 		}
+		if (expression_class == "WINDOW") {
+			return WriteWindow(expr);
+		}
 		Decline("an expression of class " + expression_class);
+	}
+
+	//! The type of a scalar subquery: that of the single column of its SELECT
+	PType ScalarSubqueryType(const JSONValue &expr) {
+		auto statement = expr.Get("subquery");
+		auto node = statement ? statement->Get("node") : nullptr;
+		if (!node || node->GetString("type") != "SELECT_NODE" || node->GetItems("select_list").size() != 1) {
+			return PType();
+		}
+		auto entry = select_types.find(node);
+		if (entry == select_types.end()) {
+			// write it once to learn the types of its scope, without changing what the query is written as
+			auto saved_index = unnamed_subquery_index;
+			auto saved_time_zone = requires_time_zone;
+			auto saved_scopes = scopes.size();
+			auto saved_cte_scopes = cte_scopes.size();
+			bool pushable = true;
+			try {
+				WriteQueryNode(*node);
+			} catch (NotPushable &) {
+				pushable = false;
+			}
+			scopes.resize(saved_scopes);
+			cte_scopes.resize(saved_cte_scopes);
+			unnamed_subquery_index = saved_index;
+			requires_time_zone = saved_time_zone;
+			if (!pushable) {
+				return PType();
+			}
+			entry = select_types.find(node);
+		}
+		return entry == select_types.end() || entry->second.size() != 1 ? PType() : entry->second[0];
 	}
 
 	std::string WriteSubquery(const JSONValue &expr) {
@@ -2591,6 +3245,240 @@ private:
 		Decline("a subquery of type " + subquery_type);
 	}
 
+	//===--------------------------------------------------------------------===//
+	// Window functions
+	//===--------------------------------------------------------------------===//
+	//! The arguments of a window function, also in the form where lead and lag keep offset and default apart
+	std::vector<const JSONValue *> WindowArguments(const JSONValue &expr) {
+		auto result = Arguments(expr);
+		if (!expr.GetItems("arguments").empty()) {
+			return result;
+		}
+		for (auto key : {"offset_expr", "default_expr"}) {
+			auto value = expr.Get(key);
+			if (value && value->kind == JSONValue::Kind::OBJECT) {
+				result.push_back(value);
+			}
+		}
+		return result;
+	}
+
+	static bool IsIntegerLiteralAtLeast(const JSONValue &expr, int64_t minimum) {
+		auto literal = expr.Get("literal");
+		if (expr.GetString("class") != "CONSTANT" || !literal || literal->GetString("kind") != "INTEGER") {
+			return false;
+		}
+		auto text = StripSeparators(literal->GetString("text"));
+		errno = 0;
+		char *end = nullptr;
+		auto value = std::strtoll(text.c_str(), &end, 10);
+		return errno == 0 && end && *end == '\0' && value >= minimum;
+	}
+
+	static bool IsRowsBoundary(const std::string &boundary) {
+		return boundary == "CURRENT_ROW_ROWS" || boundary == "EXPR_PRECEDING_ROWS" || boundary == "EXPR_FOLLOWING_ROWS";
+	}
+
+	static bool IsGroupsBoundary(const std::string &boundary) {
+		return boundary == "CURRENT_ROW_GROUPS" || boundary == "EXPR_PRECEDING_GROUPS" ||
+		       boundary == "EXPR_FOLLOWING_GROUPS";
+	}
+
+	static std::string WriteWindowBoundary(const std::string &boundary, const std::string &offset) {
+		if (boundary == "UNBOUNDED_PRECEDING") {
+			return "UNBOUNDED PRECEDING";
+		}
+		if (boundary == "UNBOUNDED_FOLLOWING") {
+			return "UNBOUNDED FOLLOWING";
+		}
+		if (boundary == "CURRENT_ROW_ROWS" || boundary == "CURRENT_ROW_RANGE" || boundary == "CURRENT_ROW_GROUPS") {
+			return "CURRENT ROW";
+		}
+		if (offset.empty()) {
+			Decline("a window boundary without offset");
+		}
+		if (boundary == "EXPR_PRECEDING_ROWS" || boundary == "EXPR_PRECEDING_RANGE" ||
+		    boundary == "EXPR_PRECEDING_GROUPS") {
+			return offset + " PRECEDING";
+		}
+		if (boundary == "EXPR_FOLLOWING_ROWS" || boundary == "EXPR_FOLLOWING_RANGE" ||
+		    boundary == "EXPR_FOLLOWING_GROUPS") {
+			return offset + " FOLLOWING";
+		}
+		Decline("the window boundary " + boundary);
+	}
+
+	//! Postgres requires constant frame offsets, of the type of the ORDER BY key for RANGE frames
+	std::string WriteFrameOffset(const JSONValue &expr, const JSONValue &offset, const std::string &mode) {
+		Constant constant;
+		if (!TryGetConstant(offset, constant) || constant.is_null) {
+			Decline("a frame offset that is not a constant");
+		}
+		if (mode != "RANGE") {
+			if (!IsIntegerType(constant.type)) {
+				Decline("a frame offset that is not an integer");
+			}
+			return WriteConstant(constant);
+		}
+		auto &orders = expr.GetItems("orders");
+		auto key = orders.size() == 1 ? orders[0].Get("expression") : nullptr;
+		if (!key) {
+			Decline("a RANGE frame offset without a single ORDER BY key");
+		}
+		auto key_type = InferType(*key);
+		if (constant.type.id == LogicalTypeId::INTERVAL) {
+			if (!IsDateTimeType(key_type) && key_type.id != LogicalTypeId::INTERVAL) {
+				Decline("an unsupported RANGE frame offset");
+			}
+			return WriteConstant(constant);
+		}
+		Constant cast_value;
+		if (!IsNumericType(key_type) || !CastConstant(constant, key_type, cast_value)) {
+			Decline("an unsupported RANGE frame offset");
+		}
+		return WriteConstant(cast_value);
+	}
+
+	std::string WriteWindow(const JSONValue &expr) {
+		auto qualified = expr.Get("qualified_name");
+		if (!expr.GetString("schema").empty() || !expr.GetString("catalog").empty() ||
+		    (qualified && qualified->GetItems("path").size() > 1)) {
+			Decline("a qualified window function");
+		}
+		for (auto key : {"ignore_nulls", "distinct"}) {
+			auto value = expr.Get(key);
+			if (value && value->boolean) {
+				Decline(std::string("a window function with ") + key);
+			}
+		}
+		if (!expr.GetItems("arg_orders").empty()) {
+			Decline("a window function with an argument ORDER BY");
+		}
+		auto name = FunctionName(expr);
+		auto arguments = WindowArguments(expr);
+		auto filter = expr.Get("filter_expr");
+		bool has_filter = filter && filter->kind == JSONValue::Kind::OBJECT;
+		static const std::set<std::string> WINDOW_AGGREGATES = {
+		    "count",      "count_star",  "sum",          "avg",      "min",       "max",     "stddev",  "variance",
+		    "stddev_pop", "stddev_samp", "var_pop",      "var_samp", "bool_and",  "bool_or", "bit_and", "bit_or",
+		    "bit_xor",    "string_agg",  "group_concat", "listagg",  "array_agg", "list"};
+		std::string result;
+		if (name == "row_number" || name == "rank" || name == "dense_rank" || name == "rank_dense" ||
+		    name == "percent_rank" || name == "cume_dist") {
+			if (!arguments.empty()) {
+				Decline("a ranking function with arguments");
+			}
+			result = (name == "rank_dense" ? std::string("dense_rank") : name) + "()";
+		} else if (name == "lead" || name == "lag") {
+			if (arguments.empty() || arguments.size() > 3 ||
+			    (arguments.size() >= 2 && !IsIntegerLiteralAtLeast(*arguments[1], 0))) {
+				Decline("an unsupported " + name);
+			}
+			if (arguments.size() == 3) {
+				auto type = InferType(*arguments[0]);
+				auto default_type = InferType(*arguments[2]);
+				if (!type.Known() || (default_type != type && default_type.id != LogicalTypeId::SQLNULL)) {
+					Constant constant;
+					Constant cast_value;
+					if (!type.Known() || !TryGetConstant(*arguments[2], constant) ||
+					    !CastConstant(constant, type, cast_value)) {
+						Decline("a default of " + name + " of another type");
+					}
+					result = name + "(" + WriteExpression(*arguments[0]) + ", " + WriteExpression(*arguments[1]) +
+					         ", " + WriteConstant(cast_value) + ")";
+				}
+			}
+			if (result.empty()) {
+				result = name + "(" + WriteArgumentList(arguments) + ")";
+			}
+		} else if (name == "first_value" || name == "last_value") {
+			if (arguments.size() != 1) {
+				Decline("an unsupported " + name);
+			}
+			result = name + "(" + WriteArgumentList(arguments) + ")";
+		} else if (name == "nth_value") {
+			if (arguments.size() != 2 || !IsIntegerLiteralAtLeast(*arguments[1], 1)) {
+				Decline("an unsupported nth_value");
+			}
+			result = name + "(" + WriteArgumentList(arguments) + ")";
+		} else if (name == "ntile") {
+			if (arguments.size() != 1 || !IsIntegerLiteralAtLeast(*arguments[0], 1)) {
+				Decline("an unsupported ntile");
+			}
+			result = name + "(" + WriteArgumentList(arguments) + ")";
+		} else if (WINDOW_AGGREGATES.count(name) > 0) {
+			if ((name == "min" || name == "max") && !binary_collation && arguments.size() == 1 &&
+			    GetStringOrdering(InferType(*arguments[0])) != StringOrdering::NONE) {
+				Decline("the string ordering of the database differs from DuckDB's");
+			}
+			result = WriteAggregateCall(name, arguments, false, std::string());
+		} else {
+			Decline("the window function " + name);
+		}
+		if (has_filter) {
+			if (WINDOW_AGGREGATES.count(name) == 0) {
+				Decline("FILTER of a window function that is not an aggregate");
+			}
+			result += " FILTER (WHERE " + WriteExpression(*filter) + ")";
+		}
+		result += " OVER (";
+		std::string separator;
+		auto &partitions = expr.GetItems("partitions");
+		if (!partitions.empty()) {
+			result += "PARTITION BY " + WriteExpressionList(partitions);
+			separator = " ";
+		}
+		auto &orders = expr.GetItems("orders");
+		if (!orders.empty()) {
+			result += separator + "ORDER BY " + WriteOrderList(orders, nullptr);
+			separator = " ";
+		}
+		auto start = expr.GetString("start");
+		auto end = expr.GetString("end");
+		auto exclude = expr.GetString("exclude_clause");
+		if (exclude.empty()) {
+			exclude = "NO_OTHER";
+		}
+		if (start.empty() || end.empty()) {
+			Decline("a window without frame");
+		}
+		if (!(start == "UNBOUNDED_PRECEDING" && end == "CURRENT_ROW_RANGE" && exclude == "NO_OTHER")) {
+			bool extended = exclude != "NO_OTHER";
+			for (auto &boundary : {start, end}) {
+				extended = extended || IsGroupsBoundary(boundary) || boundary == "EXPR_PRECEDING_RANGE" ||
+				           boundary == "EXPR_FOLLOWING_RANGE";
+			}
+			if (extended && !transaction.GetDatabase().GetVersion().AtLeast(11)) {
+				Decline("a frame that requires Postgres 11");
+			}
+			std::string mode = "RANGE";
+			if (IsRowsBoundary(start) || IsRowsBoundary(end)) {
+				mode = "ROWS";
+			} else if (IsGroupsBoundary(start) || IsGroupsBoundary(end)) {
+				mode = "GROUPS";
+			}
+			auto offset = [&](const char *key) {
+				auto value = expr.Get(key);
+				return value && value->kind == JSONValue::Kind::OBJECT ? WriteFrameOffset(expr, *value, mode)
+				                                                       : std::string();
+			};
+			auto start_offset = offset("start_expr");
+			auto end_offset = offset("end_expr");
+			result += separator + mode + " BETWEEN " + WriteWindowBoundary(start, start_offset) + " AND " +
+			          WriteWindowBoundary(end, end_offset);
+			if (exclude == "CURRENT_ROW") {
+				result += " EXCLUDE CURRENT ROW";
+			} else if (exclude == "GROUP") {
+				result += " EXCLUDE GROUP";
+			} else if (exclude == "TIES") {
+				result += " EXCLUDE TIES";
+			} else if (exclude != "NO_OTHER") {
+				Decline("the frame exclusion " + exclude);
+			}
+		}
+		return result + ")";
+	}
+
 	std::string WriteOperator(const JSONValue &expr, const std::string &type) {
 		auto &children = expr.GetItems("children");
 		if (children.empty()) {
@@ -2610,6 +3498,9 @@ private:
 		}
 		if (type == "OPERATOR_NULLIF") {
 			return "NULLIF(" + WriteExpressionList(children) + ")";
+		}
+		if (type == "GROUPING_FUNCTION") {
+			return "GROUPING(" + WriteExpressionList(children) + ")";
 		}
 		if (type == "COMPARE_IN" || type == "COMPARE_NOT_IN") {
 			std::vector<const JSONValue *> operands;
@@ -2633,7 +3524,15 @@ private:
 		    "string_agg", "group_concat", "listagg",     "array_agg", "list",     "bit_and",       "bit_or",
 		    "bit_xor",    "count_if",     "countif",     "median",    "quantile", "quantile_cont", "quantile_disc",
 		    "arg_min",    "arg_max",      "min_by",      "max_by"};
-		return AGGREGATES.count(name) > 0;
+		return AGGREGATES.count(name) > 0 || IsStatisticalAggregate(name);
+	}
+
+	//! Aggregates of two numbers, which Postgres provides with the same meaning
+	static bool IsStatisticalAggregate(const std::string &name) {
+		static const std::set<std::string> STATISTICAL = {"corr",       "covar_pop",  "covar_samp",     "regr_avgx",
+		                                                  "regr_avgy",  "regr_count", "regr_intercept", "regr_r2",
+		                                                  "regr_slope", "regr_sxx",   "regr_sxy",       "regr_syy"};
+		return STATISTICAL.count(name) > 0;
 	}
 
 	std::string WriteFunction(const JSONValue &expr) {
@@ -2783,10 +3682,725 @@ private:
 			}
 			return "starts_with(" + WriteArgumentList(arguments) + ")";
 		}
+		auto is_string = [&](idx_t i) {
+			auto type = InferType(*arguments[i]);
+			return type.id == LogicalTypeId::VARCHAR || type.id == LogicalTypeId::SQLNULL;
+		};
+		if ((name == "lower" || name == "lcase" || name == "~~*" || name == "!~~*") &&
+		    arguments.size() == (name[0] == 'l' ? 1u : 2u)) {
+			if (!transaction.GetDatabase().HasUnicodeCaseMapping(context)) {
+				// the server maps only ASCII characters to lower case
+				Decline("case mapping of a server that maps only ASCII characters");
+			}
+			for (idx_t i = 0; i < arguments.size(); i++) {
+				if (!is_string(i)) {
+					Decline("unsupported argument of " + name);
+				}
+			}
+			if (name[0] == 'l') {
+				return "lower(" + WriteExpression(*arguments[0]) + ")";
+			}
+			return "(" + WriteExpression(*arguments[0]) + (name == "~~*" ? " ILIKE " : " NOT ILIKE ") +
+			       WriteExpression(*arguments[1]) + " ESCAPE '')";
+		}
+		if (name == "contains" && arguments.size() == 2 && is_string(0) && is_string(1)) {
+			// DuckDB's contains also checks list and map membership
+			return "(strpos(" + WriteExpression(*arguments[0]) + ", " + WriteExpression(*arguments[1]) + ") > 0)";
+		}
+		if ((name == "ends_with" || name == "suffix") && arguments.size() == 2 && is_string(0) && is_string(1)) {
+			auto str = WriteExpression(*arguments[0]);
+			auto suffix = WriteExpression(*arguments[1]);
+			return "(right(" + str + ", length(" + suffix + ")) = " + suffix + ")";
+		}
 		if (name == "ifnull" && arguments.size() == 2) {
 			return "coalesce(" + WriteArgumentList(arguments) + ")";
 		}
+		std::string special;
+		if (TryWriteSpecialFunction(name, arguments, special)) {
+			return special;
+		}
 		Decline("the function " + name);
+	}
+
+	//! The type of the result of the scalar functions TryWriteSpecialFunction writes, as DuckDB has it
+	PType InferScalarFunctionType(const std::string &name, const std::vector<const JSONValue *> &arguments) {
+		static const std::set<std::string> STRING_RESULT = {"trim",   "ltrim", "rtrim",     "replace", "left",
+		                                                    "right",  "lpad",  "rpad",      "repeat",  "substring",
+		                                                    "substr", "md5",   "translate", "chr",     "sha256"};
+		static const std::set<std::string> DOUBLE_RESULT = {"sqrt",  "ln",   "log",   "log10",   "exp",     "pow",
+		                                                    "power", "^",    "**",    "cbrt",    "sin",     "cos",
+		                                                    "tan",   "atan", "atan2", "degrees", "radians", "pi"};
+		static const std::set<std::string> BOOLEAN_RESULT = {"isnan", "isinf", "isfinite", "^@"};
+		if (STRING_RESULT.count(name) > 0) {
+			return PType(LogicalTypeId::VARCHAR);
+		}
+		if (DOUBLE_RESULT.count(name) > 0 || name == "epoch") {
+			return PType(LogicalTypeId::DOUBLE);
+		}
+		if (BOOLEAN_RESULT.count(name) > 0) {
+			return PType(LogicalTypeId::BOOLEAN);
+		}
+		if (name == "strpos" || name == "instr" || name == "position" || name == "bit_length" || name == "date_diff" ||
+		    name == "datediff" || name == "epoch_ms") {
+			return PType(LogicalTypeId::BIGINT);
+		}
+		if (name == "ascii" || name == "unicode") {
+			return PType(LogicalTypeId::INTEGER);
+		}
+		if (name == "date_part" || name == "datepart") {
+			Constant part;
+			if (arguments.size() == 2 && TryGetConstant(*arguments[0], part) && !part.is_null) {
+				auto normalized = NormalizeDatePart(part.text);
+				if (normalized == "epoch" || normalized == "julian") {
+					return PType(LogicalTypeId::DOUBLE);
+				}
+				return normalized.empty() ? PType() : PType(LogicalTypeId::BIGINT);
+			}
+			return PType();
+		}
+		if (PartFunctions().count(name) > 0) {
+			return PType(LogicalTypeId::BIGINT);
+		}
+		if (name == "last_day" || name == "make_date") {
+			return PType(LogicalTypeId::DATE);
+		}
+		auto same_type = [&]() {
+			PType result;
+			for (idx_t i = 0; i < arguments.size(); i++) {
+				auto type = InferType(*arguments[i]);
+				if (i > 0 && !(type == result)) {
+					return PType();
+				}
+				result = type;
+			}
+			return result;
+		};
+		if (name == "trunc" || name == "round" || name == "round_even" || name == "roundbankers") {
+			auto type = arguments.empty() ? PType() : InferType(*arguments[0]);
+			return IsIntegerType(type) || type.id == LogicalTypeId::DOUBLE ? type : PType();
+		}
+		if (name == "ceil" || name == "ceiling" || name == "floor") {
+			auto type = arguments.size() == 1 ? InferType(*arguments[0]) : PType();
+			return IsIntegerType(type) || type.id == LogicalTypeId::DOUBLE || type.id == LogicalTypeId::FLOAT ? type
+			                                                                                                  : PType();
+		}
+		if (name == "coalesce" || name == "ifnull" || name == "greatest" || name == "least" || name == "nullif" ||
+		    name == "gcd" || name == "lcm" || name == "greatest_common_divisor" || name == "least_common_multiple" ||
+		    name == "xor" || name == "&" || name == "|" || name == "~") {
+			return same_type();
+		}
+		return PType();
+	}
+
+	//! A DuckDB date part name as Postgres names it, empty when it has none
+	static std::string NormalizeDatePart(const std::string &part) {
+		static const std::map<std::string, std::string> DATE_PARTS = {
+		    {"year", "year"},
+		    {"years", "year"},
+		    {"month", "month"},
+		    {"months", "month"},
+		    {"day", "day"},
+		    {"days", "day"},
+		    {"hour", "hour"},
+		    {"hours", "hour"},
+		    {"minute", "minute"},
+		    {"minutes", "minute"},
+		    {"second", "second"},
+		    {"seconds", "second"},
+		    {"millisecond", "millisecond"},
+		    {"milliseconds", "millisecond"},
+		    {"microsecond", "microsecond"},
+		    {"microseconds", "microsecond"},
+		    {"quarter", "quarter"},
+		    {"quarters", "quarter"},
+		    {"week", "week"},
+		    {"weeks", "week"},
+		    {"weekofyear", "week"},
+		    {"dow", "dow"},
+		    {"dayofweek", "dow"},
+		    {"isodow", "isodow"},
+		    {"doy", "doy"},
+		    {"dayofyear", "doy"},
+		    {"isoyear", "isoyear"},
+		    {"decade", "decade"},
+		    {"decades", "decade"},
+		    {"century", "century"},
+		    {"centuries", "century"},
+		    {"millennium", "millennium"},
+		    {"millennia", "millennium"},
+		    {"millenniums", "millennium"},
+		    {"epoch", "epoch"},
+		    {"julian", "julian"},
+		};
+		auto entry = DATE_PARTS.find(pgutil::Lower(part));
+		return entry == DATE_PARTS.end() ? std::string() : entry->second;
+	}
+
+	//! The date part functions, e.g. year(x), and the parts they extract
+	static const std::map<std::string, std::string> &PartFunctions() {
+		static const std::map<std::string, std::string> PART_FUNCTIONS = {{"year", "year"},
+		                                                                  {"month", "month"},
+		                                                                  {"day", "day"},
+		                                                                  {"dayofmonth", "day"},
+		                                                                  {"hour", "hour"},
+		                                                                  {"minute", "minute"},
+		                                                                  {"second", "second"},
+		                                                                  {"millisecond", "millisecond"},
+		                                                                  {"microsecond", "microsecond"},
+		                                                                  {"quarter", "quarter"},
+		                                                                  {"dayofweek", "dow"},
+		                                                                  {"isodow", "isodow"},
+		                                                                  {"dayofyear", "doy"},
+		                                                                  {"week", "week"},
+		                                                                  {"weekofyear", "week"},
+		                                                                  {"isoyear", "isoyear"},
+		                                                                  {"decade", "decade"},
+		                                                                  {"century", "century"},
+		                                                                  {"millennium", "millennium"},
+		                                                                  {"epoch", "epoch"}};
+		return PART_FUNCTIONS;
+	}
+
+	static bool IsTimestampType(const PType &type) {
+		return type.id == LogicalTypeId::DATE || type.id == LogicalTypeId::TIMESTAMP ||
+		       type.id == LogicalTypeId::TIMESTAMP_TZ;
+	}
+
+	std::string WriteDatePart(const std::string &part, const JSONValue &arg) {
+		auto type = InferType(arg);
+		bool supported;
+		switch (type.id) {
+		case LogicalTypeId::DATE:
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_TZ:
+			supported = true;
+			break;
+		case LogicalTypeId::TIME:
+			supported = part == "hour" || part == "minute" || part == "second" || part == "millisecond" ||
+			            part == "microsecond" || part == "epoch";
+			break;
+		case LogicalTypeId::INTERVAL:
+			supported = part == "year" || part == "month" || part == "day" || part == "hour" || part == "minute" ||
+			            part == "second" || part == "millisecond" || part == "microsecond" || part == "epoch";
+			break;
+		default:
+			supported = false;
+			break;
+		}
+		if (!supported) {
+			Decline("an unsupported date part");
+		}
+		auto arg_str = WriteExpression(arg);
+		if (part == "epoch" || part == "julian") {
+			// DuckDB returns a DOUBLE
+			return Float8("EXTRACT(" + pgutil::Upper(part) + " FROM " + arg_str + ")");
+		}
+		std::string field = part;
+		if (part == "millisecond" || part == "microsecond") {
+			field += "s";
+		}
+		std::string extract = "EXTRACT(" + pgutil::Upper(field) + " FROM " + arg_str + ")";
+		if (part == "second" || part == "millisecond") {
+			// Postgres includes the fractional part
+			extract = "trunc(" + extract + ")";
+		}
+		if (part == "year" && type.id != LogicalTypeId::INTERVAL) {
+			// DuckDB numbers years astronomically (0 is 1 BC), Postgres has negative years for BC
+			extract = "(CASE WHEN " + extract + " < 0 THEN " + extract + " + 1 ELSE " + extract + " END)";
+		}
+		// DuckDB's date parts are BIGINTs, EXTRACT returns NUMERIC
+		return "CAST(" + extract + " AS BIGINT)";
+	}
+
+	std::string WriteDateDiff(const std::string &part, const JSONValue &start, const JSONValue &end) {
+		auto is_supported = [](const PType &type) {
+			return type.id == LogicalTypeId::DATE || type.id == LogicalTypeId::TIMESTAMP;
+		};
+		if (!is_supported(InferType(start)) || !is_supported(InferType(end))) {
+			// DuckDB computes differences of TIMESTAMP WITH TIME ZONE values with calendar arithmetic
+			Decline("an unsupported date_diff argument");
+		}
+		auto start_str = WriteExpression(start);
+		auto end_str = WriteExpression(end);
+		auto extract = [](const std::string &field, const std::string &expr) {
+			return "CAST(EXTRACT(" + field + " FROM " + expr + ") AS BIGINT)";
+		};
+		auto diff = [&](const std::string &field) {
+			return "(" + extract(field, end_str) + " - " + extract(field, start_str) + ")";
+		};
+		auto months = [&](const std::string &expr) {
+			return "(" + extract("YEAR", expr) + " * 12 + " + extract("MONTH", expr) + " - 1)";
+		};
+		// DuckDB counts the boundaries crossed: for units of time a floor division of the epoch
+		auto epoch_units = [&](const std::string &units) {
+			return "CAST(floor(EXTRACT(EPOCH FROM " + end_str + ") * " + units + ") - floor(EXTRACT(EPOCH FROM " +
+			       start_str + ") * " + units + ") AS BIGINT)";
+		};
+		auto days = "(CAST(" + end_str + " AS DATE) - CAST(" + start_str + " AS DATE))";
+		if (part == "year" || part == "isoyear") {
+			return diff(pgutil::Upper(part));
+		}
+		if (part == "decade" || part == "century" || part == "millennium") {
+			std::string divisor = part == "decade" ? "10" : part == "century" ? "100" : "1000";
+			return "(" + extract("YEAR", end_str) + " / " + divisor + " - " + extract("YEAR", start_str) + " / " +
+			       divisor + ")";
+		}
+		if (part == "month") {
+			return "(" + months(end_str) + " - " + months(start_str) + ")";
+		}
+		if (part == "quarter") {
+			return "(" + months(end_str) + " / 3 - " + months(start_str) + " / 3)";
+		}
+		if (part == "day") {
+			return "CAST(" + days + " AS BIGINT)";
+		}
+		if (part == "week") {
+			// weeks count the distance in days, not the Monday crossings
+			return "CAST(" + days + " / 7 AS BIGINT)";
+		}
+		if (part == "hour") {
+			return epoch_units("1 / 3600.0");
+		}
+		if (part == "minute") {
+			return epoch_units("1 / 60.0");
+		}
+		if (part == "second") {
+			return epoch_units("1");
+		}
+		if (part == "millisecond") {
+			return epoch_units("1000");
+		}
+		if (part == "microsecond") {
+			return epoch_units("1000000");
+		}
+		Decline("an unsupported date_diff part");
+	}
+
+	std::string WriteRound(const std::vector<const JSONValue *> &arguments, bool half_even) {
+		auto &arg = *arguments[0];
+		auto type = InferType(arg);
+		int64_t precision = 0;
+		if (arguments.size() == 2) {
+			Constant constant;
+			if (!TryGetConstant(*arguments[1], constant) || constant.is_null || !IsIntegerType(constant.type)) {
+				Decline("a round precision that is not a constant");
+			}
+			errno = 0;
+			precision = std::strtoll(constant.text.c_str(), nullptr, 10);
+			if (errno != 0) {
+				Decline("a round precision out of range");
+			}
+		} else if (arguments.size() != 1) {
+			Decline("round with " + std::to_string(arguments.size()) + " arguments");
+		}
+		auto arg_str = WriteExpression(arg);
+		if (IsIntegerType(type)) {
+			if (precision >= 0) {
+				return arg_str;
+			}
+			if (half_even) {
+				Decline("an unsupported round_even argument");
+			}
+			// NUMERIC rounds half away from zero, as DuckDB does, and the result keeps the integer type
+			return "CAST(round(" + arg_str + ", " + std::to_string(precision) + ") AS " + WriteType(type) + ")";
+		}
+		if (type.id == LogicalTypeId::DECIMAL && !half_even) {
+			return "round(" + arg_str + ", " + std::to_string(precision) + ")";
+		}
+		if (type.id != LogicalTypeId::DOUBLE || precision > 22 || precision < -22) {
+			Decline("an unsupported round argument");
+		}
+		// DuckDB rounds doubles as std::round(x * 10^p) / 10^p: Postgres' round(DOUBLE PRECISION) rounds half to
+		// even (as DuckDB's round_even), half away from zero is emulated on the (exact) fractional part
+		std::string modifier =
+		    "CAST('1e" + std::to_string(precision < 0 ? -precision : precision) + "' AS DOUBLE PRECISION)";
+		std::string scaled =
+		    precision == 0 ? arg_str : "(" + arg_str + (precision > 0 ? " * " : " / ") + modifier + ")";
+		std::string rounded;
+		if (half_even) {
+			rounded = "round(" + scaled + ")";
+		} else {
+			rounded = "(CASE WHEN abs(" + scaled + " - trunc(" + scaled + ")) >= 0.5 THEN trunc(" + scaled +
+			          ") + sign(" + scaled + ") ELSE trunc(" + scaled + ") END)";
+		}
+		if (precision == 0) {
+			return rounded;
+		}
+		return "(" + rounded + (precision > 0 ? " / " : " * ") + modifier + ")";
+	}
+
+	//! Functions Postgres has with the same name and meaning, for arguments of the kinds they take
+	enum class ArgumentKind : uint8_t { STRING, NUMBER, ANY };
+
+	static const std::map<std::string, ArgumentKind> &SameNameFunctions() {
+		static const std::map<std::string, ArgumentKind> FUNCTIONS = {
+		    {"trim", ArgumentKind::STRING},     {"ltrim", ArgumentKind::STRING},
+		    {"rtrim", ArgumentKind::STRING},    {"replace", ArgumentKind::STRING},
+		    {"strpos", ArgumentKind::STRING},   {"instr", ArgumentKind::STRING},
+		    {"position", ArgumentKind::STRING}, {"md5", ArgumentKind::STRING},
+		    {"ascii", ArgumentKind::STRING},    {"translate", ArgumentKind::STRING},
+		    {"^@", ArgumentKind::STRING},       {"bit_length", ArgumentKind::STRING},
+		    {"ceil", ArgumentKind::NUMBER},     {"ceiling", ArgumentKind::NUMBER},
+		    {"floor", ArgumentKind::NUMBER},    {"trunc", ArgumentKind::NUMBER},
+		    {"sign", ArgumentKind::NUMBER},     {"cbrt", ArgumentKind::NUMBER},
+		    {"sin", ArgumentKind::NUMBER},      {"cos", ArgumentKind::NUMBER},
+		    {"tan", ArgumentKind::NUMBER},      {"atan", ArgumentKind::NUMBER},
+		    {"atan2", ArgumentKind::NUMBER},    {"degrees", ArgumentKind::NUMBER},
+		    {"radians", ArgumentKind::NUMBER},  {"pi", ArgumentKind::NUMBER},
+		    {"coalesce", ArgumentKind::ANY},    {"nullif", ArgumentKind::ANY},
+		    {"greatest", ArgumentKind::ANY},    {"least", ArgumentKind::ANY}};
+		return FUNCTIONS;
+	}
+
+	bool TryWriteSpecialFunction(const std::string &name, const std::vector<const JSONValue *> &arguments,
+	                             std::string &result) {
+		auto version = transaction.GetDatabase().GetVersion();
+		auto arg = [&](idx_t i) -> const JSONValue & {
+			if (i >= arguments.size()) {
+				Decline("too few arguments for " + name);
+			}
+			return *arguments[i];
+		};
+		auto is_string = [](const PType &type) {
+			return type.id == LogicalTypeId::VARCHAR || type.id == LogicalTypeId::SQLNULL;
+		};
+		auto is_number = [](const PType &type) {
+			return IsNumericType(type) || type.id == LogicalTypeId::SQLNULL;
+		};
+		auto is_integer = [](const PType &type) {
+			return IsIntegerType(type) || type.id == LogicalTypeId::SQLNULL;
+		};
+		auto require_types = [&](const std::function<bool(const PType &)> &check) {
+			for (auto argument : arguments) {
+				if (!check(InferType(*argument))) {
+					Decline("unsupported argument type for " + name);
+				}
+			}
+		};
+		auto require_count = [&](idx_t minimum, idx_t maximum) {
+			if (arguments.size() < minimum || arguments.size() > maximum) {
+				Decline(name + " with " + std::to_string(arguments.size()) + " arguments");
+			}
+		};
+		auto literal_string = [&](idx_t i) {
+			Constant constant;
+			if (!TryGetConstant(arg(i), constant) || constant.is_null || constant.type.id != LogicalTypeId::VARCHAR) {
+				Decline("a date part that is not a string literal");
+			}
+			return constant.text;
+		};
+		static const std::map<std::string, std::vector<idx_t>> INTEGER_ARGUMENTS = {
+		    {"left", {1}},   {"right", {1}},        {"lpad", {1}},     {"rpad", {1}},
+		    {"repeat", {1}}, {"substring", {1, 2}}, {"substr", {1, 2}}};
+		auto integer_arguments = INTEGER_ARGUMENTS.find(name);
+		if ((name == "substring" || name == "substr") &&
+		    (arguments.size() < 2 || !IsIntegerLiteralAtLeast(arg(1), 0) ||
+		     (arguments.size() == 3 && !IsIntegerLiteralAtLeast(arg(2), 0)))) {
+			// DuckDB counts negative offsets from the end of the string
+			Decline("a substring that is not of literal non-negative offsets");
+		}
+		if (integer_arguments != INTEGER_ARGUMENTS.end()) {
+			require_count(2, name == "lpad" || name == "rpad" || name == "substring" || name == "substr" ? 3 : 2);
+			if (!is_string(InferType(arg(0)))) {
+				Decline("unsupported argument type for " + name);
+			}
+			if ((name == "lpad" || name == "rpad")) {
+				Constant fill;
+				if (arguments.size() != 3 || !TryGetConstant(arg(2), fill) || fill.is_null ||
+				    fill.type.id != LogicalTypeId::VARCHAR || fill.text.empty()) {
+					// DuckDB raises an error for an empty fill string, Postgres returns the string
+					Decline("unsupported padding");
+				}
+			}
+			std::string args;
+			for (idx_t i = 0; i < arguments.size(); i++) {
+				auto written = WriteExpression(arg(i));
+				bool is_integer_argument = false;
+				for (auto index : integer_arguments->second) {
+					is_integer_argument = is_integer_argument || index == i;
+				}
+				if (is_integer_argument) {
+					// these functions only take INTEGER arguments in Postgres
+					Constant constant;
+					if (TryGetConstant(arg(i), constant) && !constant.is_null) {
+						errno = 0;
+						auto value = std::strtoll(constant.text.c_str(), nullptr, 10);
+						if (!IsIntegerType(constant.type) || errno != 0 || value < INT32_MIN || value > INT32_MAX) {
+							Decline("an argument out of range");
+						}
+						written = value < 0 ? "(" + std::to_string(value) + ")" : std::to_string(value);
+					} else {
+						auto type = InferType(arg(i));
+						if (!IsIntegerType(type)) {
+							Decline("unsupported argument type for " + name);
+						}
+						if (type.id != LogicalTypeId::INTEGER) {
+							written = "CAST(" + written + " AS INTEGER)";
+						}
+					}
+				} else if (i > 0 && !is_string(InferType(arg(i)))) {
+					Decline("unsupported argument type for " + name);
+				}
+				args += (i > 0 ? ", " : "") + written;
+			}
+			result = (name == "substring" ? std::string("substr") : name) + "(" + args + ")";
+			return true;
+		}
+		if (name == "unicode") {
+			require_count(1, 1);
+			require_types(is_string);
+			// DuckDB returns -1 for an empty string, Postgres' ascii returns 0
+			auto x = WriteExpression(arg(0));
+			result = "(CASE WHEN " + x + " = '' THEN -1 ELSE ascii(" + x + ") END)";
+			return true;
+		}
+		if (name == "trunc" && arguments.size() == 1 && IsIntegerType(InferType(arg(0)))) {
+			// DuckDB returns the integer itself, Postgres would compute in DOUBLE PRECISION
+			result = WriteExpression(arg(0));
+			return true;
+		}
+		if (name == "chr") {
+			require_count(1, 1);
+			require_types(is_integer);
+			result = "chr(CAST(" + WriteExpression(arg(0)) + " AS INTEGER))";
+			return true;
+		}
+		if (name == "sha256") {
+			require_count(1, 1);
+			if (!version.AtLeast(11)) {
+				Decline("sha256 before Postgres 11");
+			}
+			auto type = InferType(arg(0));
+			auto arg_str = WriteExpression(arg(0));
+			if (type.id == LogicalTypeId::VARCHAR) {
+				arg_str = "convert_to(" + arg_str + ", 'UTF8')";
+			} else if (type.id != LogicalTypeId::BLOB) {
+				Decline("an unsupported sha256 argument");
+			}
+			result = "encode(sha256(" + arg_str + "), 'hex')";
+			return true;
+		}
+		if (name == "sqrt") {
+			require_count(1, 1);
+			require_types(is_number);
+			// Postgres raises an error where DuckDB yields NaN
+			auto x = Float8(WriteExpression(arg(0)));
+			result = "(CASE WHEN " + x + " < 0 THEN CAST('NaN' AS DOUBLE PRECISION) ELSE sqrt(" + x + ") END)";
+			return true;
+		}
+		if (name == "ln" || ((name == "log" || name == "log10") && arguments.size() == 1)) {
+			require_count(1, 1);
+			require_types(is_number);
+			// Postgres raises an error where DuckDB yields -inf or NaN
+			auto x = Float8(WriteExpression(arg(0)));
+			result = "(CASE WHEN " + x + " = 0 THEN CAST('-Infinity' AS DOUBLE PRECISION) WHEN " + x +
+			         " < 0 THEN CAST('NaN' AS DOUBLE PRECISION) ELSE " + (name == "ln" ? "ln(" : "log(") + x + ") END)";
+			return true;
+		}
+		if (name == "exp") {
+			require_count(1, 1);
+			require_types(is_number);
+			// Postgres raises an error on underflow and overflow where DuckDB yields 0 or inf
+			auto x = Float8(WriteExpression(arg(0)));
+			result = "(CASE WHEN " + x + " < -745.2 THEN CAST(0 AS DOUBLE PRECISION) WHEN " + x + " > 709.79 AND " + x +
+			         " <> 'NaN' THEN CAST('Infinity' AS DOUBLE PRECISION) ELSE exp(" + x + ") END)";
+			return true;
+		}
+		if (name == "pow" || name == "power" || name == "^" || name == "**") {
+			require_count(2, 2);
+			require_types(is_number);
+			auto x = Float8(WriteExpression(arg(0)));
+			auto y = Float8(WriteExpression(arg(1)));
+			// Postgres raises an error where DuckDB yields inf or NaN
+			// (C's pow(-inf, y) is inf for a positive and 0 for a negative non-integer y)
+			auto fractional = y + " <> trunc(" + y + ")";
+			result = "(CASE WHEN " + x + " = 0 AND " + y + " < 0 THEN CAST('Infinity' AS DOUBLE PRECISION) WHEN " + x +
+			         " = '-Infinity' AND " + fractional + " THEN (CASE WHEN " + y +
+			         " > 0 THEN CAST('Infinity' AS DOUBLE PRECISION) ELSE CAST(0 AS DOUBLE PRECISION) END) WHEN " + x +
+			         " < 0 AND " + fractional + " THEN CAST('NaN' AS DOUBLE PRECISION) ELSE power(" + x + ", " + y +
+			         ") END)";
+			return true;
+		}
+		if (name == "isnan" || name == "isinf" || name == "isfinite") {
+			require_count(1, 1);
+			auto type = InferType(arg(0));
+			auto x = WriteExpression(arg(0));
+			if (type.id == LogicalTypeId::FLOAT || type.id == LogicalTypeId::DOUBLE) {
+				// Postgres considers NaN equal to itself
+				auto is_nan = "(" + x + " = 'NaN')";
+				auto is_inf = "(abs(" + x + ") = 'Infinity')";
+				if (name == "isnan") {
+					result = is_nan;
+				} else if (name == "isinf") {
+					result = is_inf;
+				} else {
+					result = "(NOT (" + is_nan + " OR " + is_inf + "))";
+				}
+				return true;
+			}
+			if (IsTimestampType(type) && name != "isnan") {
+				result = name == "isfinite" ? "isfinite(" + x + ")" : "(NOT isfinite(" + x + "))";
+				return true;
+			}
+			Decline("an unsupported argument for " + name);
+		}
+		if (name == "gcd" || name == "lcm" || name == "greatest_common_divisor" || name == "least_common_multiple") {
+			require_count(2, 2);
+			require_types(is_integer);
+			if (!version.AtLeast(13)) {
+				Decline(name + " before Postgres 13");
+			}
+			result = std::string(name == "gcd" || name == "greatest_common_divisor" ? "gcd(" : "lcm(") +
+			         WriteArgumentList(arguments) + ")";
+			return true;
+		}
+		if (name == "xor" || name == "&" || name == "|" || name == "~") {
+			require_count(name == "~" ? 1 : 2, name == "~" ? 1 : 2);
+			require_types(is_integer);
+			if (arguments.size() == 1) {
+				result = "(~" + WriteExpression(arg(0)) + ")";
+			} else {
+				auto op = name == "xor" ? std::string("#") : name;
+				result = "(" + WriteExpression(arg(0)) + " " + op + " " + WriteExpression(arg(1)) + ")";
+			}
+			return true;
+		}
+		if (name == "round" || name == "round_even" || name == "roundbankers") {
+			result = WriteRound(arguments, name != "round");
+			return true;
+		}
+		bool extracts = name == "date_part" || name == "datepart" || name == "date_diff" || name == "datediff" ||
+		                name == "epoch" || name == "epoch_ms";
+		if (extracts && !version.AtLeast(14)) {
+			// EXTRACT returns an exact NUMERIC from Postgres 14
+			Decline(name + " before Postgres 14");
+		}
+		if (name == "date_part" || name == "datepart") {
+			require_count(2, 2);
+			auto part = NormalizeDatePart(literal_string(0));
+			if (part.empty()) {
+				Decline("an unsupported date part");
+			}
+			result = WriteDatePart(part, arg(1));
+			return true;
+		}
+		auto part_entry = PartFunctions().find(name);
+		if (part_entry != PartFunctions().end()) {
+			require_count(1, 1);
+			result = WriteDatePart(part_entry->second, arg(0));
+			return true;
+		}
+		if (name == "epoch_ms") {
+			require_count(1, 1);
+			if (!IsTimestampType(InferType(arg(0)))) {
+				// epoch_ms(BIGINT) converts milliseconds to a timestamp
+				Decline("an unsupported epoch_ms argument");
+			}
+			result = "CAST(floor(EXTRACT(EPOCH FROM " + WriteExpression(arg(0)) + ") * 1000) AS BIGINT)";
+			return true;
+		}
+		if (name == "date_diff" || name == "datediff") {
+			require_count(3, 3);
+			auto part = NormalizeDatePart(literal_string(0));
+			result = WriteDateDiff(part, arg(1), arg(2));
+			return true;
+		}
+		if (name == "date_trunc" || name == "datetrunc") {
+			require_count(2, 2);
+			auto part = NormalizeDatePart(literal_string(0));
+			if (part == "millisecond" || part == "microsecond") {
+				part += "s";
+			}
+			static const std::set<std::string> TRUNC_PARTS = {
+			    "microseconds", "milliseconds", "second", "minute", "hour",    "day",       "week",
+			    "month",        "quarter",      "year",   "decade", "century", "millennium"};
+			auto type = InferType(arg(1));
+			if (TRUNC_PARTS.count(part) == 0 || !IsTimestampType(type)) {
+				Decline("an unsupported date_trunc");
+			}
+			auto x = WriteExpression(arg(1));
+			if (type.id == LogicalTypeId::DATE) {
+				// DuckDB truncates dates to a TIMESTAMP, Postgres would pick the TIMESTAMP WITH TIME ZONE overload
+				x = "CAST(" + x + " AS TIMESTAMP)";
+			}
+			result = "date_trunc('" + part + "', " + x + ")";
+			return true;
+		}
+		if (name == "last_day") {
+			require_count(1, 1);
+			auto type = InferType(arg(0));
+			if (type.id != LogicalTypeId::DATE && type.id != LogicalTypeId::TIMESTAMP) {
+				Decline("an unsupported last_day argument");
+			}
+			result = "CAST(date_trunc('month', CAST(" + WriteExpression(arg(0)) +
+			         " AS TIMESTAMP)) + INTERVAL '1 month' - INTERVAL '1 day' AS DATE)";
+			return true;
+		}
+		if (name == "make_date") {
+			require_count(3, 3);
+			require_types(is_integer);
+			// DuckDB numbers years astronomically (0 is 1 BC), Postgres has negative years for BC (-1 is 1 BC)
+			auto year = "CAST(" + WriteExpression(arg(0)) + " AS INTEGER)";
+			result = "make_date((CASE WHEN " + year + " <= 0 THEN " + year + " - 1 ELSE " + year + " END), CAST(" +
+			         WriteExpression(arg(1)) + " AS INTEGER), CAST(" + WriteExpression(arg(2)) + " AS INTEGER))";
+			return true;
+		}
+		if (name == "to_timestamp") {
+			require_count(1, 1);
+			require_types(is_number);
+			requires_time_zone = true;
+			result = "to_timestamp(" + Float8(WriteExpression(arg(0))) + ")";
+			return true;
+		}
+		auto same_name = SameNameFunctions().find(name);
+		if (same_name == SameNameFunctions().end() || (name == "trunc" && arguments.size() != 1)) {
+			return false;
+		}
+		switch (same_name->second) {
+		case ArgumentKind::STRING:
+			require_types(is_string);
+			break;
+		case ArgumentKind::NUMBER:
+			require_types(is_number);
+			break;
+		case ArgumentKind::ANY: {
+			if (arguments.empty()) {
+				Decline(name + " without arguments");
+			}
+			for (auto argument : arguments) {
+				if (!InferType(*argument).Known()) {
+					Decline("an argument of unknown type for " + name);
+				}
+			}
+			break;
+		}
+		}
+		std::string function = name;
+		if (name == "^@") {
+			function = version.AtLeast(11) ? "starts_with" : "";
+			if (function.empty()) {
+				result = "(strpos(" + WriteArgumentList(arguments) + ") = 1)";
+				return true;
+			}
+		} else if (name == "trim" && arguments.size() == 2) {
+			// DuckDB's trim(string, characters) is btrim in Postgres
+			function = "btrim";
+		} else if (name == "instr" || name == "position") {
+			function = "strpos";
+		} else if (name == "ceiling") {
+			function = "ceil";
+		}
+		result = function + "(";
+		if ((name == "greatest" || name == "least") && !binary_collation) {
+			// the result depends on the string ordering
+			for (idx_t i = 0; i < arguments.size(); i++) {
+				result += (i > 0 ? ", " : "") + WriteOrderedExpression(*arguments[i]);
+			}
+		} else {
+			result += WriteArgumentList(arguments);
+		}
+		result += ")";
+		return true;
 	}
 
 	std::string WriteAggregate(const JSONValue &expr, const std::string &name) {
@@ -2879,6 +4493,16 @@ private:
 		}
 		if ((name == "count_star" || name == "count") && arguments.empty()) {
 			return "count(*)";
+		}
+		if (IsStatisticalAggregate(name)) {
+			if (arguments.size() != 2) {
+				Decline("the aggregate " + name + " with " + std::to_string(arguments.size()) + " arguments");
+			}
+			for (auto argument : arguments) {
+				if (!IsNumericType(InferType(*argument))) {
+					Decline("unsupported argument type for " + name);
+				}
+			}
 		}
 		if (name == "count" && arguments.size() != 1) {
 			Decline("count with more than one argument");
@@ -2974,9 +4598,14 @@ private:
 	std::vector<PType> result_types;
 	std::vector<std::string> result_names;
 	std::set<const JSONValue *> result_nodes;
+	std::set<const JSONValue *> positional_nodes;
 	std::deque<SelectScope> scopes;
 	//! The types of the select list entries of the SELECTs written
 	std::map<const JSONValue *, std::vector<PType>> select_types;
+	//! The columns the SELECTs written produce, and whether they are known
+	std::map<const JSONValue *, std::pair<std::vector<std::pair<std::string, PType>>, bool>> select_columns;
+	//! The CTEs visible where the writer is, innermost last
+	std::deque<std::vector<Relation>> cte_scopes;
 	idx_t unnamed_subquery_index = 0;
 };
 
@@ -3070,26 +4699,51 @@ bool IsTrivialQuery(const JSONValue &node) {
 
 } // namespace
 
-bool PgDatabase::HasBinaryCollation(Context &context) {
+void PgDatabase::CheckCollation(Context &context) {
 	std::lock_guard<std::mutex> guard(collation_lock);
-	if (!collation_checked) {
-		collation_checked = true;
-		auto connection = pool->Acquire();
-		std::string provider_query = version.AtLeast(15) ? "datlocprovider::text" : "'c'";
-		auto result = connection->TryQuery(&context, "SELECT datcollate, " + provider_query +
-		                                                 " FROM pg_database WHERE datname = current_database()");
-		if (result && result->Count() > 0) {
-			auto collation = pgutil::Lower(result->GetString(0, 0));
-			auto provider = result->GetString(0, 1);
-			if (provider == "b") {
-				binary_collation = true;
-			} else if (provider == "c") {
-				binary_collation =
-				    collation == "c" || collation == "posix" || collation == "c.utf-8" || collation == "c.utf8";
-			}
-		}
+	if (collation_checked) {
+		return;
 	}
+	collation_checked = true;
+	auto connection = pool->Acquire();
+	std::string provider_query = version.AtLeast(15) ? "datlocprovider::text" : "'c'";
+	std::string locale_query = version.AtLeast(17) ? "datlocale" : "NULL";
+	auto result = connection->TryQuery(&context, "SELECT datcollate, " + provider_query + ", datctype, " +
+	                                                 locale_query + ", pg_encoding_to_char(encoding)" +
+	                                                 " FROM pg_database WHERE datname = current_database()");
+	if (!result || result->Count() == 0) {
+		return;
+	}
+	auto collation = pgutil::Lower(result->GetString(0, 0));
+	auto provider = result->GetString(0, 1);
+	auto ctype = pgutil::Lower(result->GetString(0, 2));
+	auto locale = result->IsNull(0, 3) ? std::string() : pgutil::Lower(result->GetString(0, 3));
+	bool utf8 = pgutil::Lower(result->GetString(0, 4)) == "utf8";
+	auto ascii_ctype = [](const std::string &name) {
+		return name == "c" || name == "posix";
+	};
+	// string ordering matches DuckDB's (byte-wise) only with C-like collations, and case mapping matches DuckDB's
+	// (Unicode) only when the character classification is not plain ASCII
+	if (provider == "b") {
+		binary_collation = true;
+		unicode_case_mapping = utf8 && !ascii_ctype(locale);
+	} else if (provider == "c") {
+		binary_collation = collation == "c" || collation == "posix" || collation == "c.utf-8" || collation == "c.utf8";
+		unicode_case_mapping = utf8 && !ascii_ctype(ctype);
+	} else {
+		// ICU
+		unicode_case_mapping = utf8;
+	}
+}
+
+bool PgDatabase::HasBinaryCollation(Context &context) {
+	CheckCollation(context);
 	return binary_collation;
+}
+
+bool PgDatabase::HasUnicodeCaseMapping(Context &context) {
+	CheckCollation(context);
+	return unicode_case_mapping;
 }
 
 void PgDatabase::PushdownRemoteQuery(QueryPushdownInput &input) {

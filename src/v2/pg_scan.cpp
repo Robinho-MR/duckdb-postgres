@@ -13,8 +13,8 @@ void PgScanBindData::SetTablePages(Context &context, const PgDatabase &database,
 	auto setting = UnsignedSetting(context, "pg_pages_per_task");
 	pages_per_task = setting && *setting > 0 ? *setting : DEFAULT_PAGES_PER_TASK;
 	bool use_ctid_scan = BooleanSetting(context, "pg_use_ctid_scan", true);
-	if (use_text_protocol || query_mode == PgQueryMode::PLAIN_QUERY_BINARY) {
-		// a ctid scan is only supported for the binary copy
+	if (use_text_protocol) {
+		// a ctid scan is only supported for the binary protocol
 		use_ctid_scan = false;
 	}
 	if (database.GetVersion().major_v < 14) {
@@ -320,6 +320,7 @@ void PostgresScanInitGlobal(TableFunction::InitGlobalInput &input) {
 		gstate->transaction = &PgDatabase::GetTransaction(context, bind.database_name, false);
 		guard = gstate->transaction->LockConnection(&context, connection);
 	} else {
+		PgDatabase::GetTransaction(context, bind.database_name, false).CheckExecutionWithoutTransaction();
 		gstate->own_connection = database->GetPool().Acquire();
 		connection = &gstate->own_connection.GetConnection();
 	}
