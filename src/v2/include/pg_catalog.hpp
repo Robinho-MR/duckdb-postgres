@@ -12,6 +12,8 @@
 #include "pg_connection.hpp"
 #include "pg_types.hpp"
 
+#include "dbconnector/pool.hpp"
+
 #include <deque>
 #include <map>
 #include <memory>
@@ -55,19 +57,36 @@ struct PgTableInfo {
 	std::string comment;
 };
 
-//! The connections to the server that are not in use
-class PgConnectionPool {
+//===--------------------------------------------------------------------===//
+// Connection pool
+//===--------------------------------------------------------------------===//
+using PgPooledConnection = dbconnector::pool::PooledConnection<PGConnection>;
+
+//! The connections of an attached database: the connections of its transactions, of the threads of its scans and
+//! the pinned connections (postgres_pin_connection, CONNECT)
+class PgConnectionPool final : public dbconnector::pool::ConnectionPool<PGConnection> {
 public:
-	explicit PgConnectionPool(PgDatabase &database) : database(database) {
+	PgConnectionPool(dbconnector::pool::ConnectionPoolConfig config, std::string connection_string,
+	                 std::string attach_path);
+	~PgConnectionPool() override;
+
+	static dbconnector::pool::ConnectionPoolConfig CreateConfig(Context &context);
+
+	bool PoolEnabled() {
+		return GetMaxConnections() > 0;
 	}
-	std::unique_ptr<PGConnection> Acquire();
-	void Release(std::unique_ptr<PGConnection> connection);
-	void Clear();
+	//! A connection for another thread of a scan: nothing when the pool has no connection to spare
+	bool TryGetConnection(PgPooledConnection &connection);
+
+protected:
+	std::unique_ptr<PGConnection> CreateNewConnection() override;
+	bool CheckConnectionHealthy(PGConnection &conn) override;
+	bool CheckConnectionAliveNoRoundTrip(PGConnection &conn) override;
+	void ResetConnection(PGConnection &conn) override;
 
 private:
-	PgDatabase &database;
-	std::mutex lock;
-	std::vector<std::unique_ptr<PGConnection>> idle;
+	const std::string connection_string;
+	const std::string attach_path;
 };
 
 //! The rows of a query read in parts, from the connection or from what was buffered of them when the connection of
@@ -162,7 +181,7 @@ private:
 	PgDatabase &database;
 	bool read_only;
 	std::recursive_mutex connection_lock;
-	std::unique_ptr<PGConnection> connection;
+	PgPooledConnection connection;
 	bool started = false;
 	PgResultStream *active_stream = nullptr;
 
@@ -272,11 +291,30 @@ public:
 		return scan_function;
 	}
 	PgConnectionPool &GetPool() {
+		return *pool;
+	}
+	const std::shared_ptr<PgConnectionPool> &GetPoolPtr() const {
 		return pool;
 	}
+	//! The connection a CONNECT session of the context runs on, pinned in the pool
+	uint64_t GetConnectSessionConnection(Context &context);
+	void PushdownQuery(QueryPushdownInput &input) override;
+	//! Claims a SELECT the core offers, as a postgres_query of the query translated to Postgres SQL
+	void PushdownRemoteQuery(QueryPushdownInput &input);
+	//! Whether the database orders strings by their bytes, as DuckDB does
+	bool HasBinaryCollation(Context &context);
+	//! Whether plain scans of a table run as parallel ctid scans, as the settings at attach time say
+	bool ParallelScansSupported() const {
+		return parallel_scans_supported;
+	}
+	//! The attached Postgres databases the context can see
+	static std::vector<PgDatabase *> ListAttached(Context &context);
 	//! BEGIN TRANSACTION ISOLATION LEVEL ... [READ ONLY]
 	std::string BeginTransactionQuery() const;
 	std::unique_ptr<PGConnection> Connect();
+	bool RemotePushdownEnabled() const {
+		return remote_pushdown;
+	}
 
 	//! The transaction the connection of the context runs on the attached Postgres database of that name
 	static PgTransaction &GetTransaction(Context &context, const std::string &database_name, bool modifies);
@@ -293,7 +331,12 @@ private:
 	bool read_only;
 	PostgresVersion version;
 	VirtualScanFunction scan_function;
-	PgConnectionPool pool;
+	std::shared_ptr<PgConnectionPool> pool;
+	bool remote_pushdown = true;
+	std::mutex collation_lock;
+	bool collation_checked = false;
+	bool parallel_scans_supported = false;
+	bool binary_collation = false;
 };
 
 //! The scan function of the tables, built per database

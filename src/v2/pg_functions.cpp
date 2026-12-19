@@ -126,12 +126,16 @@ PgQueryMode ParseQueryMode(const std::string &text) {
 	                                  "\", expected one of: AUTO, COPY_BINARY, PLAIN_QUERY_BINARY, PLAIN_QUERY_TEXT");
 }
 
-struct ConnectionHolder {
-	PgDatabase &database;
-	std::unique_ptr<PGConnection> connection;
-	~ConnectionHolder() {
+//! A pinned connection taken out of its pool for the duration of a call, pinned back when it ends
+struct PinnedConnectionHolder {
+	PgPooledConnection connection;
+	~PinnedConnectionHolder() {
 		if (connection) {
-			database.GetPool().Release(std::move(connection));
+			try {
+				connection.PinBack();
+			} catch (...) {
+				// the pool of the connection is gone
+			}
 		}
 	}
 };
@@ -195,8 +199,7 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 			if (value.IsNull()) {
 				ThrowError(ErrorCode::BINDER, "Specified connection must be not null");
 			}
-			ThrowError(ErrorCode::NOT_IMPLEMENTED,
-			           "Pinned connections are not supported by this build of the Postgres extension");
+			bind.pinned_connection_id = value.Get<uint64_t>();
 		} else if (name == "preliminary_queries") {
 			bind.preliminary_queries = ExtractPreliminaryQueries(value);
 		} else if (name == "clear_catalog_cache") {
@@ -236,14 +239,18 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 	std::vector<std::string> names;
 	if (!command) {
 		// prepare the query to read the types of its parameters and of its result
-		ConnectionHolder holder {*database, nullptr};
+		PinnedConnectionHolder pinned;
+		PgPooledConnection own_connection;
 		PGConnection *connection;
 		std::unique_lock<std::recursive_mutex> guard;
-		if (bind.use_transaction) {
+		if (bind.pinned_connection_id > 0) {
+			pinned.connection = UnpinConnection(*database, bind.pinned_connection_id);
+			connection = &pinned.connection.GetConnection();
+		} else if (bind.use_transaction) {
 			guard = PgDatabase::GetTransaction(context, bind.database_name, false).LockConnection(&context, connection);
 		} else {
-			holder.connection = database->GetPool().Acquire();
-			connection = holder.connection.get();
+			own_connection = database->GetPool().Acquire();
+			connection = &own_connection.GetConnection();
 		}
 		auto description = connection->Describe(&context, bind.sql);
 		auto nparams = static_cast<idx_t>(PQnparams(description->res));
@@ -353,7 +360,259 @@ void ClearCacheExec(TableFunction::ExecInput &input) {
 	state.finished = true;
 }
 
+//===--------------------------------------------------------------------===//
+// postgres_configure_pool
+//===--------------------------------------------------------------------===//
+struct DoneState {
+	bool done = false;
+};
+
+void DoneInit(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<DoneState>();
+}
+
+struct ConfigurePoolBindData {
+	std::optional<std::string> catalog_name;
+	std::optional<std::string> acquire_mode;
+	std::optional<uint64_t> max_connections;
+	std::optional<uint64_t> wait_timeout_millis;
+	std::optional<bool> enable_thread_local_cache;
+	std::optional<uint64_t> max_lifetime_millis;
+	std::optional<uint64_t> idle_timeout_millis;
+	std::optional<bool> enable_reaper_thread;
+	std::optional<std::string> health_check_query;
+	std::optional<uint64_t> alive_bypass_window_millis;
+};
+
+const char *const POOL_COLUMNS[][2] = {{"catalog_name", "VARCHAR"},
+                                       {"acquire_mode", "VARCHAR"},
+                                       {"available_connections", "UBIGINT"},
+                                       {"total_connections", "UBIGINT"},
+                                       {"max_connections", "UBIGINT"},
+                                       {"wait_timeout_millis", "UBIGINT"},
+                                       {"cache_hits", "UBIGINT"},
+                                       {"cache_misses", "UBIGINT"},
+                                       {"try_failures", "UBIGINT"},
+                                       {"thread_local_cache_enabled", "BOOLEAN"},
+                                       {"thread_local_cache_hits", "UBIGINT"},
+                                       {"thread_local_cache_misses", "UBIGINT"},
+                                       {"max_lifetime_millis", "UBIGINT"},
+                                       {"idle_timeout_millis", "UBIGINT"},
+                                       {"reaper_thread_running", "BOOLEAN"},
+                                       {"reaper_thread_period_millis", "UBIGINT"},
+                                       {"health_check_query", "VARCHAR"},
+                                       {"alive_bypass_window_millis", "UBIGINT"}};
+
+const char *const POOL_OPTIONS[][2] = {{"catalog_name", "VARCHAR"},
+                                       {"acquire_mode", "VARCHAR"},
+                                       {"max_connections", "UBIGINT"},
+                                       {"wait_timeout_millis", "UBIGINT"},
+                                       {"enable_thread_local_cache", "BOOLEAN"},
+                                       {"max_lifetime_millis", "UBIGINT"},
+                                       {"idle_timeout_millis", "UBIGINT"},
+                                       {"enable_reaper_thread", "BOOLEAN"},
+                                       {"health_check_query", "VARCHAR"},
+                                       {"alive_bypass_window_millis", "UBIGINT"}};
+
+void ConfigurePoolBind(TableFunction::BindInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	for (auto &column : POOL_COLUMNS) {
+		input.AddResultColumn(column[0], factory.ParseType(column[1]));
+	}
+	ConfigurePoolBindData bind;
+	bool any_option = false;
+	auto counts = input.GetArgumentCounts();
+	for (auto index = counts.NamedOffset() + counts.named_fixed; index < counts.Total(); index++) {
+		auto name = pgutil::Lower(input.GetArgName(index));
+		auto value = input.GetConstantArgument(index);
+		if (value.IsNull()) {
+			continue;
+		}
+		if (name == "catalog_name") {
+			bind.catalog_name = value.ToText();
+			continue;
+		}
+		any_option = true;
+		if (name == "acquire_mode") {
+			auto mode = value.ToText();
+			try {
+				dbconnector::pool::AcquireModeHelpers::FromString(mode);
+			} catch (std::exception &ex) {
+				ThrowError(ErrorCode::BINDER, ex.what());
+			}
+			bind.acquire_mode = mode;
+		} else if (name == "max_connections") {
+			bind.max_connections = value.Get<uint64_t>();
+		} else if (name == "wait_timeout_millis") {
+			bind.wait_timeout_millis = value.Get<uint64_t>();
+		} else if (name == "enable_thread_local_cache") {
+			bind.enable_thread_local_cache = value.Get<bool>();
+		} else if (name == "max_lifetime_millis") {
+			bind.max_lifetime_millis = value.Get<uint64_t>();
+		} else if (name == "idle_timeout_millis") {
+			bind.idle_timeout_millis = value.Get<uint64_t>();
+		} else if (name == "enable_reaper_thread") {
+			bind.enable_reaper_thread = value.Get<bool>();
+		} else if (name == "health_check_query") {
+			bind.health_check_query = value.ToText();
+		} else if (name == "alive_bypass_window_millis") {
+			bind.alive_bypass_window_millis = value.Get<uint64_t>();
+		}
+	}
+	if (!bind.catalog_name && any_option) {
+		ThrowError(ErrorCode::BINDER, "'catalog_name' argument must be specified to change any option value on the "
+		                              "connection pool of this catalog");
+	}
+	input.SetBindData<ConfigurePoolBindData>(std::move(bind));
+}
+
+void ConfigurePoolExec(TableFunction::ExecInput &input) {
+	auto &bind = input.GetBindData<ConfigurePoolBindData>();
+	auto &state = input.GetGlobalState<DoneState>();
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto output = input.GetOutputChunk();
+	if (state.done) {
+		for (idx_t c = 0; c < output.GetVectorCount(); c++) {
+			output.GetVector(c).SetSize(0);
+		}
+		return;
+	}
+	state.done = true;
+	std::vector<PgDatabase *> databases;
+	for (auto database : PgDatabase::ListAttached(context)) {
+		if (!bind.catalog_name || database->GetName() == *bind.catalog_name) {
+			databases.push_back(database);
+		}
+	}
+	if (bind.catalog_name && databases.empty()) {
+		ThrowError(ErrorCode::INVALID_INPUT, "Catalog not found, name: '" + *bind.catalog_name + "'");
+	}
+	if (bind.catalog_name) {
+		auto &pool = databases[0]->GetPool();
+		if (bind.acquire_mode) {
+			pool.SetAcquireMode(*bind.acquire_mode);
+		}
+		if (bind.max_connections) {
+			pool.SetMaxConnections(*bind.max_connections);
+		}
+		if (bind.wait_timeout_millis) {
+			pool.SetWaitTimeoutMillis(*bind.wait_timeout_millis);
+		}
+		if (bind.enable_thread_local_cache) {
+			pool.SetThreadLocalCacheEnabled(*bind.enable_thread_local_cache);
+		}
+		if (bind.max_lifetime_millis) {
+			pool.SetMaxLifetimeMillis(*bind.max_lifetime_millis);
+		}
+		if (bind.idle_timeout_millis) {
+			pool.SetIdleTimeoutMillis(*bind.idle_timeout_millis);
+		}
+		if (bind.enable_reaper_thread) {
+			if (*bind.enable_reaper_thread) {
+				pool.EnsureReaperRunning();
+			} else {
+				pool.ShutdownReaper();
+			}
+		}
+		if (bind.health_check_query) {
+			pool.SetHealthCheckQuery(*bind.health_check_query);
+		}
+		if (bind.alive_bypass_window_millis) {
+			pool.SetAliveBypassWindowMillis(*bind.alive_bypass_window_millis);
+		}
+	}
+	auto rows = databases.size();
+	for (idx_t c = 0; c < output.GetVectorCount(); c++) {
+		output.GetVector(c).SetSize(rows);
+	}
+	for (idx_t r = 0; r < rows; r++) {
+		auto &pool = databases[r]->GetPool();
+		idx_t c = 0;
+		auto set = [&](const Value &value) {
+			output.GetVector(c++).SetValue(r, value);
+		};
+		auto u64 = [&](uint64_t value) {
+			set(Value::Create(factory, value));
+		};
+		set(Value::Create(factory, varchar_t(databases[r]->GetName())));
+		set(Value::Create(factory, varchar_t(dbconnector::pool::AcquireModeHelpers::ToString(pool.GetAcquireMode()))));
+		u64(pool.GetAvailableConnections());
+		u64(pool.GetTotalConnections());
+		u64(pool.GetMaxConnections());
+		u64(pool.GetWaitTimeoutMillis());
+		u64(pool.GetCacheHits());
+		u64(pool.GetCacheMisses());
+		u64(pool.GetTryFailures());
+		set(Value::Create(factory, pool.IsThreadLocalCacheEnabled()));
+		u64(pool.GetThreadLocalCacheHits());
+		u64(pool.GetThreadLocalCacheMisses());
+		u64(pool.GetMaxLifetimeMillis());
+		u64(pool.GetIdleTimeoutMillis());
+		set(Value::Create(factory, pool.IsReaperRunning()));
+		u64(pool.GetReaperPeriodMillis());
+		set(Value::Create(factory, varchar_t(pool.GetHealthCheckQuery())));
+		u64(pool.GetAliveBypassWindowMillis());
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// postgres_pin_connection / postgres_close_pinned_connection
+//===--------------------------------------------------------------------===//
+PgDatabase &FindDatabaseByName(Context &context, const std::string &name) {
+	auto database = PgDatabase::Find(context, name);
+	if (!database) {
+		ThrowError(ErrorCode::BINDER, "Failed to find attached database \"" + name + "\"");
+	}
+	return *database;
+}
+
+void PinConnectionExec(ScalarFunction::ExecInput &input) {
+	auto value = input.GetArg(0).GetValue(0);
+	if (value.IsNull()) {
+		ThrowError(ErrorCode::INVALID_INPUT, "Specified attached database name must be not null");
+	}
+	auto &context = input.GetContext();
+	auto &database = FindDatabaseByName(context, value.ToText());
+	auto &pool = database.GetPool();
+	auto id = pool.PinConnection(pool.ForceAcquire());
+	auto result = input.GetResult();
+	auto count = input.GetRowCount();
+	result.SetSize(count);
+	for (idx_t r = 0; r < count; r++) {
+		result.GetDataMutable<uint64_t>()[r] = id;
+	}
+}
+
+void ClosePinnedConnectionExec(ScalarFunction::ExecInput &input) {
+	auto name_value = input.GetArg(0).GetValue(0);
+	if (name_value.IsNull()) {
+		ThrowError(ErrorCode::INVALID_INPUT, "Specified catalog name must be not null");
+	}
+	auto id_value = input.GetArg(1).GetValue(0);
+	if (id_value.IsNull()) {
+		ThrowError(ErrorCode::INVALID_INPUT, "Specified connection ID must be not null");
+	}
+	auto &context = input.GetContext();
+	auto &database = FindDatabaseByName(context, name_value.ToText());
+	{ auto connection = UnpinConnection(database, id_value.Get<uint64_t>()); }
+	auto result = input.GetResult();
+	auto count = input.GetRowCount();
+	result.SetSize(count);
+	for (idx_t r = 0; r < count; r++) {
+		result.GetValidityMutable().SetInvalid(r);
+	}
+}
+
 } // namespace
+
+PgPooledConnection UnpinConnection(PgDatabase &database, uint64_t connection_id) {
+	try {
+		return database.GetPool().UnpinConnection(connection_id);
+	} catch (dbconnector::pool::PoolException &ex) {
+		ThrowError(ErrorCode::INVALID_INPUT, ex.what());
+	}
+}
 
 void RegisterPostgresFunctions(Extension &extension, Factory &factory) {
 	auto varchar = factory.ParseType("VARCHAR");
@@ -380,6 +639,35 @@ void RegisterPostgresFunctions(Extension &extension, Factory &factory) {
 	    .SetExecCallback(ClearCacheExec);
 	clear_cache.GetDocs().SetDescription("Clears the cached catalog of the attached Postgres databases");
 	extension.Register(clear_cache);
+
+	auto configure_pool = TableFunction::Create(factory);
+	configure_pool.SetName("postgres_configure_pool")
+	    .SetBindCallback(ConfigurePoolBind)
+	    .SetInitGlobalCallback(DoneInit)
+	    .SetExecCallback(ConfigurePoolExec);
+	for (auto &option : POOL_OPTIONS) {
+		configure_pool.GetSignature().AddTypedKwarg("options", option[0], factory.ParseType(option[1]));
+	}
+	configure_pool.GetDocs().SetDescription(
+	    "Shows and changes the connection pools of the attached Postgres databases");
+	extension.Register(configure_pool);
+
+	auto ubigint = factory.ParseType("UBIGINT");
+	auto pin = ScalarFunction::Create(factory);
+	pin.SetName("postgres_pin_connection").SetExecCallback(PinConnectionExec);
+	pin.GetSignature().AddParameter(varchar).SetReturnType(ubigint);
+	pin.SetNullHandling(FunctionNullHandling::SPECIAL)
+	    .SetFallibility(FunctionFallibility::FALLIBLE)
+	    .SetStability(FunctionStability::VOLATILE);
+	extension.Register(pin);
+
+	auto close_pinned = ScalarFunction::Create(factory);
+	close_pinned.SetName("postgres_close_pinned_connection").SetExecCallback(ClosePinnedConnectionExec);
+	close_pinned.GetSignature().AddParameter(varchar).AddParameter(ubigint).SetReturnType(factory.ParseType("BOOLEAN"));
+	close_pinned.SetNullHandling(FunctionNullHandling::SPECIAL)
+	    .SetFallibility(FunctionFallibility::FALLIBLE)
+	    .SetStability(FunctionStability::VOLATILE);
+	extension.Register(close_pinned);
 }
 
 } // namespace postgres_scanner

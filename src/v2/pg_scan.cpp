@@ -45,8 +45,9 @@ struct PgScanGlobalState {
 	std::mutex lock;
 	PgDatabase *database = nullptr;
 	PgTransaction *transaction = nullptr;
-	//! For postgres_query without the transaction
-	std::unique_ptr<PGConnection> own_connection;
+	//! For postgres_query without the transaction, or on a pinned connection
+	PgPooledConnection own_connection;
+	bool own_connection_pinned = false;
 	std::vector<idx_t> column_ids;
 	std::vector<PgType> column_types;
 	std::string select_list;
@@ -66,8 +67,12 @@ struct PgScanGlobalState {
 	bool params_result_taken = false;
 
 	~PgScanGlobalState() {
-		if (own_connection && database) {
-			database->GetPool().Release(std::move(own_connection));
+		if (own_connection && own_connection_pinned) {
+			try {
+				own_connection.PinBack();
+			} catch (...) {
+				// the pool of the connection is gone
+			}
 		}
 	}
 };
@@ -76,7 +81,9 @@ struct PgScanLocalState {
 	PgDatabase *database = nullptr;
 	PgTransaction *transaction = nullptr;
 	//! A connection of this thread, in a transaction on the snapshot of the transaction
-	std::unique_ptr<PGConnection> worker_connection;
+	PgPooledConnection worker_connection;
+	//! The pool had no connection for this thread
+	bool no_connection = false;
 	PGConnection *connection = nullptr;
 	bool on_transaction = false;
 	std::unique_ptr<PgResultStream> stream;
@@ -95,8 +102,8 @@ struct PgScanLocalState {
 	~PgScanLocalState() {
 		stream.reset();
 		if (worker_connection) {
-			// a connection in the middle of a COPY is not reused
-			worker_connection.reset();
+			// the pool cancels a COPY that was not read to the end when the connection is returned
+			worker_connection = PgPooledConnection();
 		}
 	}
 };
@@ -244,10 +251,20 @@ bool NextTask(const PgScanBindData &bind, PgScanGlobalState &gstate, PgScanLocal
 	return true;
 }
 
+//! Gives the thread a connection of the pool, false when the pool has none to spare
+bool AcquireWorker(PgScanGlobalState &gstate, PgScanLocalState &lstate) {
+	if (lstate.worker_connection) {
+		return true;
+	}
+	return gstate.database->GetPool().TryGetConnection(lstate.worker_connection);
+}
+
 void ConnectWorker(Context &context, PgScanGlobalState &gstate, PgScanLocalState &lstate) {
 	auto &database = *gstate.database;
-	lstate.worker_connection = database.Connect();
-	auto &connection = *lstate.worker_connection;
+	if (!lstate.worker_connection) {
+		lstate.worker_connection = database.GetPool().ForceAcquire();
+	}
+	auto &connection = lstate.worker_connection.GetConnection();
 	connection.Execute(&context, database.BeginTransactionQuery());
 	if (!gstate.snapshot.empty()) {
 		connection.Execute(&context, "SET TRANSACTION SNAPSHOT '" + gstate.snapshot + "'");
@@ -260,7 +277,7 @@ void ConnectWorker(Context &context, PgScanGlobalState &gstate, PgScanLocalState
 	if (idle_timeout) {
 		connection.Execute(&context, "SET idle_in_transaction_session_timeout=" + std::to_string(*idle_timeout));
 	}
-	lstate.connection = lstate.worker_connection.get();
+	lstate.connection = &lstate.worker_connection.GetConnection();
 }
 
 struct PgScanGlobalHolder {
@@ -294,12 +311,17 @@ void PostgresScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	}
 	PGConnection *connection;
 	std::unique_lock<std::recursive_mutex> guard;
-	if (bind.use_transaction) {
+	if (bind.pinned_connection_id > 0) {
+		// the pinned connection is taken out of the pool while the scan uses it, so that no other scan can
+		gstate->own_connection = UnpinConnection(*database, bind.pinned_connection_id);
+		gstate->own_connection_pinned = true;
+		connection = &gstate->own_connection.GetConnection();
+	} else if (bind.use_transaction) {
 		gstate->transaction = &PgDatabase::GetTransaction(context, bind.database_name, false);
 		guard = gstate->transaction->LockConnection(&context, connection);
 	} else {
 		gstate->own_connection = database->GetPool().Acquire();
-		connection = gstate->own_connection.get();
+		connection = &gstate->own_connection.GetConnection();
 	}
 	for (auto &query : bind.preliminary_queries) {
 		connection->Execute(&context, query);
@@ -366,9 +388,13 @@ void PostgresScanInitLocal(TableFunction::InitLocalInput &input) {
 			lstate->connection = &gstate.transaction->GetConnection(&context);
 			lstate->on_transaction = true;
 		} else {
-			lstate->connection = gstate.own_connection.get();
+			lstate->connection = &gstate.own_connection.GetConnection();
 		}
 		lstate->has_task = NextTask(bind, gstate, *lstate);
+	} else if (!AcquireWorker(gstate, *lstate)) {
+		// the pool is exhausted: the other threads read the table
+		lstate->no_connection = true;
+		lstate->finished = true;
 	} else {
 		lstate->has_task = NextTask(bind, gstate, *lstate);
 		if (lstate->has_task) {
@@ -664,7 +690,14 @@ std::optional<std::string> PushableConstant(const Expression &expr, const Pushab
 			return std::nullopt;
 		}
 		auto number = value.Get<double>();
-		if (!std::isfinite(number) || (number == 0 && std::signbit(number))) {
+		if (std::isnan(number)) {
+			// Postgres orders NaN above every other value and equal to itself, as DuckDB does
+			return std::string("'NaN'::DOUBLE PRECISION");
+		}
+		if (std::isinf(number)) {
+			return std::string(number > 0 ? "'Infinity'::DOUBLE PRECISION" : "'-Infinity'::DOUBLE PRECISION");
+		}
+		if (number == 0 && std::signbit(number)) {
 			return std::nullopt;
 		}
 		// the exact value, which Postgres compares as DOUBLE PRECISION like DuckDB compares the FLOAT
@@ -820,6 +853,100 @@ std::optional<std::string> TransformFilter(FilterContext &filter, const Expressi
 	return "(" + (ordered ? OrderedColumn(*column) : column->sql) + " " + op + " " + *constant + ")";
 }
 
+//! A filter as DuckDB shows the filters of a scan: a comparison of a column and a constant or a NULL test without
+//! parentheses, any other expression as DuckDB prints it
+std::string DisplayFilter(FilterContext &filter, const Expression &expr, bool top) {
+	auto type = expr.GetType();
+	auto child = [&](idx_t i) {
+		return DisplayFilter(filter, expr.GetChild(i), false);
+	};
+	switch (type) {
+	case ExpressionType::BOUND_COLUMN_REF: {
+		auto column = filter.input.GetColumnIndex(expr.GetColumnIndex());
+		auto &bind = filter.bind;
+		if (IsTableOidColumn(bind, column)) {
+			return "tableoid";
+		}
+		if (column < bind.display_names.size()) {
+			return bind.display_names[column];
+		}
+		if (column < bind.names.size()) {
+			return bind.names[column];
+		}
+		return "#" + std::to_string(column);
+	}
+	case ExpressionType::VALUE_CONSTANT:
+		return expr.GetConstantValue().ToSQLString();
+	case ExpressionType::CONJUNCTION_AND:
+	case ExpressionType::CONJUNCTION_OR: {
+		std::string result = "(" + child(0);
+		for (idx_t i = 1; i < expr.GetChildCount(); i++) {
+			result += (type == ExpressionType::CONJUNCTION_AND ? " AND " : " OR ") + child(i);
+		}
+		return result + ")";
+	}
+	case ExpressionType::OPERATOR_IS_NULL:
+	case ExpressionType::OPERATOR_IS_NOT_NULL: {
+		auto text = child(0) + (type == ExpressionType::OPERATOR_IS_NULL ? " IS NULL" : " IS NOT NULL");
+		return top ? text : "(" + text + ")";
+	}
+	case ExpressionType::OPERATOR_NOT:
+		return "(NOT " + child(0) + ")";
+	case ExpressionType::COMPARE_IN:
+	case ExpressionType::COMPARE_NOT_IN: {
+		std::string list;
+		for (idx_t i = 1; i < expr.GetChildCount(); i++) {
+			list += (i == 1 ? "" : ", ") + child(i);
+		}
+		return "(" + child(0) + (type == ExpressionType::COMPARE_IN ? " IN (" : " NOT IN (") + list + "))";
+	}
+	case ExpressionType::COMPARE_BETWEEN:
+		return "(" + child(0) + " BETWEEN " + child(1) + " AND " + child(2) + ")";
+	case ExpressionType::OPERATOR_CAST:
+		return "CAST(" + child(0) + " AS " + expr.GetReturnType().ToText() + ")";
+	default:
+		break;
+	}
+	const char *op = nullptr;
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+		op = "=";
+		break;
+	case ExpressionType::COMPARE_NOTEQUAL:
+		op = "!=";
+		break;
+	case ExpressionType::COMPARE_LESSTHAN:
+		op = "<";
+		break;
+	case ExpressionType::COMPARE_GREATERTHAN:
+		op = ">";
+		break;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		op = "<=";
+		break;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		op = ">=";
+		break;
+	case ExpressionType::COMPARE_DISTINCT_FROM:
+		op = "IS DISTINCT FROM";
+		break;
+	case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+		op = "IS NOT DISTINCT FROM";
+		break;
+	default:
+		break;
+	}
+	if (op && expr.GetChildCount() == 2) {
+		auto text = child(0) + " " + op + " " + child(1);
+		return top ? text : "(" + text + ")";
+	}
+	std::string args;
+	for (idx_t i = 0; i < expr.GetChildCount(); i++) {
+		args += (i == 0 ? "" : ", ") + child(i);
+	}
+	return (type == ExpressionType::BOUND_FUNCTION ? expr.GetFunctionName() : std::string("?")) + "(" + args + ")";
+}
+
 } // namespace
 
 //! Whether the pushed condition is exactly the predicate: the bounds of a BETWEEN can be exclusive, which the API does
@@ -850,6 +977,14 @@ void PostgresScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
 		}
 		bind.conditions.push_back(std::move(condition));
 	};
+	auto add_display = [&](std::string text) {
+		for (auto &existing : bind.display_filters) {
+			if (existing == text) {
+				return;
+			}
+		}
+		bind.display_filters.push_back(std::move(text));
+	};
 	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
 		auto expr = input.GetFilter(i);
 		// a part of a conjunction narrows the rows as well, the predicate is accepted when every part is pushed
@@ -873,6 +1008,14 @@ void PostgresScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
 		}
 		if (complete && IsExactlyPushed(expr)) {
 			input.Accept(i);
+			// EXPLAIN shows the accepted filters as DuckDB shows the filters of its own scans
+			if (expr.GetType() == ExpressionType::CONJUNCTION_AND) {
+				for (idx_t c = 0; c < expr.GetChildCount(); c++) {
+					add_display(DisplayFilter(filter, expr.GetChild(c), true));
+				}
+			} else {
+				add_display(DisplayFilter(filter, expr, true));
+			}
 		}
 	}
 }

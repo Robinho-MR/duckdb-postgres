@@ -480,6 +480,71 @@ void PGConnection::CancelActiveCommand() {
 	}
 }
 
+bool PGConnection::PingServer(const std::string &health_check_query) {
+	std::lock_guard<std::mutex> guard(connection_lock);
+	if (!connection || PQstatus(connection) != CONNECTION_OK) {
+		return false;
+	}
+	stream_active = false;
+	if (health_check_query.empty()) {
+		return true;
+	}
+	PGResult result(PQexec(connection, health_check_query.c_str()));
+	return PQresultStatus(result.res) == PGRES_TUPLES_OK;
+}
+
+bool PGConnection::IsAliveNoRoundTrip() {
+	std::lock_guard<std::mutex> guard(connection_lock);
+	if (!connection || PQstatus(connection) != CONNECTION_OK) {
+		return false;
+	}
+	// PQconsumeInput does not block, it fails (and sets CONNECTION_BAD) when it reads EOF from the server. Before
+	// closing the connection the server sends an error message (e.g. on pg_terminate_backend): the call that reads it
+	// succeeds and only the next one reads the EOF, so it is called a few times
+	for (idx_t i = 0; i < 3; i++) {
+		if (!PQconsumeInput(connection)) {
+			return false;
+		}
+	}
+	return PQstatus(connection) == CONNECTION_OK;
+}
+
+void PGConnection::Reset(const std::string &health_check_query) {
+	{
+		std::lock_guard<std::mutex> guard(connection_lock);
+		if (!connection) {
+			ThrowError(ErrorCode::INTERNAL, "Cannot reset a connection that is not open");
+		}
+		stream_cancelled = false;
+		if (stream_active || HasActiveCommand()) {
+			// the results of the command that was not read to the end are not needed, do not wait for all of them
+			stream_active = false;
+			WaitState state(nullptr);
+			if (RequestCancel(state)) {
+				DiscardResults(state);
+			}
+			if (!connection) {
+				ThrowError(ErrorCode::IO, "Cannot reset a connection: the command that runs on it cannot be cancelled");
+			}
+		}
+		if (PQisnonblocking(connection)) {
+			PQsetnonblocking(connection, 0);
+		}
+		auto tx_status = PQtransactionStatus(connection);
+		if (tx_status == PQTRANS_INTRANS || tx_status == PQTRANS_INERROR) {
+			PGResult rollback(PQexec(connection, "ROLLBACK"));
+		}
+		PGResult discard(PQexec(connection, "DISCARD ALL"));
+		if (PQresultStatus(discard.res) == PGRES_COMMAND_OK) {
+			return;
+		}
+		PQreset(connection);
+	}
+	if (!PingServer(health_check_query)) {
+		ThrowError(ErrorCode::INTERNAL, "Connection reset failure");
+	}
+}
+
 bool PGConnection::ResetStreamCancelled() {
 	std::lock_guard<std::mutex> guard(connection_lock);
 	bool result = stream_cancelled;

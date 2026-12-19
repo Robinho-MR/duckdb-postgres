@@ -15,6 +15,7 @@ find_package(PostgreSQL REQUIRED)
 
 set(POSTGRES_SCANNER_INCLUDE_DIRS
     ${CMAKE_CURRENT_LIST_DIR}/src/v2/include ${DUCKDB_MODULE_BASE_DIR}/tools/cpp
+    ${CMAKE_CURRENT_LIST_DIR}/database-connector/src/include
     ${PostgreSQL_INCLUDE_DIRS})
 
 if(WIN32)
@@ -24,11 +25,13 @@ if(WIN32)
 endif()
 
 set(POSTGRES_SCANNER_EXTENSION_FILES
+    src/v2/pg_binary.cpp
     src/v2/pg_catalog.cpp
     src/v2/pg_common.cpp
     src/v2/pg_connection.cpp
     src/v2/pg_extension.cpp
     src/v2/pg_functions.cpp
+    src/v2/pg_pushdown.cpp
     src/v2/pg_reader.cpp
     src/v2/pg_scan.cpp
     src/v2/pg_types.cpp

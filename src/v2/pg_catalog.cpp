@@ -1,5 +1,8 @@
 #include "pg_catalog.hpp"
 
+#include <algorithm>
+#include <set>
+
 #include "pg_scan.hpp"
 #include "pg_writer.hpp"
 
@@ -33,36 +36,103 @@ std::string ViewTableName(const std::string &view_name) {
 static const char VIEW_TABLE_PREFIX[] = "__postgres_view__";
 
 //===--------------------------------------------------------------------===//
-// Connection pool
+// The attached databases
 //===--------------------------------------------------------------------===//
-std::unique_ptr<PGConnection> PgConnectionPool::Acquire() {
+static std::mutex &RegistryLock() {
+	static std::mutex *lock = new std::mutex();
+	return *lock;
+}
+
+static std::set<PgDatabase *> &Registry() {
+	static std::set<PgDatabase *> *registry = new std::set<PgDatabase *>();
+	return *registry;
+}
+
+static void RegisterDatabase(PgDatabase *database) {
+	std::lock_guard<std::mutex> guard(RegistryLock());
+	Registry().insert(database);
+}
+
+static void UnregisterDatabase(PgDatabase *database) {
+	std::lock_guard<std::mutex> guard(RegistryLock());
+	Registry().erase(database);
+}
+
+std::vector<PgDatabase *> PgDatabase::ListAttached(Context &context) {
+	std::vector<PgDatabase *> candidates;
 	{
-		std::lock_guard<std::mutex> guard(lock);
-		while (!idle.empty()) {
-			auto connection = std::move(idle.back());
-			idle.pop_back();
-			if (connection->IsOpen() && PQstatus(connection->GetConn()) == CONNECTION_OK) {
-				return connection;
-			}
+		std::lock_guard<std::mutex> guard(RegistryLock());
+		candidates.assign(Registry().begin(), Registry().end());
+	}
+	std::vector<PgDatabase *> result;
+	for (auto database : candidates) {
+		if (Find(context, database->GetName()) == database) {
+			result.push_back(database);
 		}
 	}
-	return database.Connect();
+	std::sort(result.begin(), result.end(), [](PgDatabase *a, PgDatabase *b) { return a->GetName() < b->GetName(); });
+	return result;
 }
 
-void PgConnectionPool::Release(std::unique_ptr<PGConnection> connection) {
-	if (!connection || !connection->IsOpen() || PQstatus(connection->GetConn()) != CONNECTION_OK ||
-	    PQtransactionStatus(connection->GetConn()) != PQTRANS_IDLE) {
-		return;
-	}
-	std::lock_guard<std::mutex> guard(lock);
-	if (idle.size() < 16) {
-		idle.push_back(std::move(connection));
-	}
+//===--------------------------------------------------------------------===//
+// Connection pool
+//===--------------------------------------------------------------------===//
+PgConnectionPool::PgConnectionPool(dbconnector::pool::ConnectionPoolConfig config, std::string connection_string_p,
+                                   std::string attach_path_p)
+    : dbconnector::pool::ConnectionPool<PGConnection>(std::move(config)),
+      connection_string(std::move(connection_string_p)), attach_path(std::move(attach_path_p)) {
 }
 
-void PgConnectionPool::Clear() {
-	std::lock_guard<std::mutex> guard(lock);
-	idle.clear();
+PgConnectionPool::~PgConnectionPool() = default;
+
+bool PgConnectionPool::TryGetConnection(PgPooledConnection &connection) {
+	PgPooledConnection acquired = PoolEnabled() ? TryAcquire() : ForceAcquire();
+	if (!acquired) {
+		return false;
+	}
+	connection = std::move(acquired);
+	return true;
+}
+
+std::unique_ptr<PGConnection> PgConnectionPool::CreateNewConnection() {
+	return PGConnection::Open(connection_string, attach_path);
+}
+
+bool PgConnectionPool::CheckConnectionHealthy(PGConnection &conn) {
+	return conn.IsOpen() && conn.PingServer(GetHealthCheckQuery());
+}
+
+bool PgConnectionPool::CheckConnectionAliveNoRoundTrip(PGConnection &conn) {
+	return conn.IsAliveNoRoundTrip();
+}
+
+void PgConnectionPool::ResetConnection(PGConnection &conn) {
+	conn.Reset(GetHealthCheckQuery());
+}
+
+dbconnector::pool::ConnectionPoolConfig PgConnectionPool::CreateConfig(Context &context) {
+	dbconnector::pool::ConnectionPoolConfig config;
+	auto acquire_mode = StringSetting(context, "pg_pool_acquire_mode");
+	if (acquire_mode && !acquire_mode->empty()) {
+		config.acquire_mode = dbconnector::pool::AcquireModeHelpers::FromString(*acquire_mode);
+	}
+	auto unsigned_setting = [&](const char *name, uint64_t default_value) {
+		auto value = UnsignedSetting(context, name);
+		return value ? *value : default_value;
+	};
+	config.max_connections = unsigned_setting("pg_pool_max_connections", config.max_connections);
+	config.wait_timeout_millis = unsigned_setting("pg_pool_wait_timeout_millis", config.wait_timeout_millis);
+	config.tl_cache_enabled = BooleanSetting(context, "pg_pool_enable_thread_local_cache", config.tl_cache_enabled);
+	config.max_lifetime_millis = unsigned_setting("pg_pool_max_lifetime_millis", config.max_lifetime_millis);
+	config.idle_timeout_millis = unsigned_setting("pg_pool_idle_timeout_millis", config.idle_timeout_millis);
+	config.start_reaper_thread = BooleanSetting(context, "pg_pool_enable_reaper_thread", config.start_reaper_thread);
+	auto health_check = StringSetting(context, "pg_pool_health_check_query");
+	if (health_check) {
+		config.health_check_query = *health_check;
+	}
+	config.alive_bypass_window_millis =
+	    unsigned_setting("pg_pool_alive_bypass_window_millis", config.alive_bypass_window_millis);
+	return config;
 }
 
 //===--------------------------------------------------------------------===//
@@ -185,9 +255,6 @@ PgTransaction::PgTransaction(PgDatabase &database, bool read_only) : database(da
 }
 
 PgTransaction::~PgTransaction() {
-	if (connection) {
-		database.GetPool().Release(std::move(connection));
-	}
 }
 
 void PgTransaction::Commit(Context &context) {
@@ -208,7 +275,7 @@ void PgTransaction::Commit(Context &context) {
 		ThrowError(ErrorCode::TRANSACTION, "the transaction was rolled back by the Postgres server: one of its "
 		                                   "queries was cancelled when the query was interrupted");
 	}
-	database.GetPool().Release(std::move(connection));
+	connection = PgPooledConnection();
 }
 
 void PgTransaction::Rollback(Context &context) {
@@ -226,12 +293,13 @@ void PgTransaction::Rollback(Context &context) {
 			try {
 				connection->QueryNoInterrupt(&context, "ROLLBACK");
 			} catch (...) {
-				connection.reset();
+				connection.Invalidate();
+				connection = PgPooledConnection();
 				return;
 			}
 		}
 	}
-	database.GetPool().Release(std::move(connection));
+	connection = PgPooledConnection();
 }
 
 void PgTransaction::BeginStream(Context *context, PgResultStream &stream, const std::string &query) {
@@ -254,7 +322,7 @@ std::unique_lock<std::recursive_mutex> PgTransaction::LockConnection(Context *co
 		started = true;
 		connection->Execute(context, database.BeginTransactionQuery());
 	}
-	result = connection.get();
+	result = &connection.GetConnection();
 	return guard;
 }
 
@@ -1080,6 +1148,7 @@ void PgTable::BindScan(ScanBindInput &input) {
 	bind.table_name = table_info.name;
 	for (auto &column : table_info.columns) {
 		bind.names.push_back(column.pg_name);
+		bind.display_names.push_back(column.name);
 		bind.types.push_back(column.type);
 		bind.pg_type_names.push_back(column.pg_type_sql);
 	}
@@ -1675,7 +1744,7 @@ std::string CreateConnectionString(const std::optional<Secret> &secret, const st
 
 PgDatabase::PgDatabase(VirtualCatalog::AttachInput &input)
     : VirtualDatabase(input), name(input.GetName()), attach_path(input.GetPath()), read_only(input.IsReadOnly()),
-      scan_function(*this, CreatePostgresScanFunction(input.GetContext().GetFactory())), pool(*this) {
+      scan_function(*this, CreatePostgresScanFunction(input.GetContext().GetFactory())) {
 	auto &context = input.GetContext();
 	if (!BooleanSetting(context, "enable_external_access", true)) {
 		ThrowError(ErrorCode::PERMISSION, "Attaching Postgres databases is disabled through configuration");
@@ -1747,12 +1816,25 @@ PgDatabase::PgDatabase(VirtualCatalog::AttachInput &input)
 	default_schema = schema_filter.empty() ? "public" : schema_filter[0];
 	input.SetDefaultSchema(default_schema);
 
-	auto connection = Connect();
-	version = connection->GetPostgresVersion(&context);
-	pool.Release(std::move(connection));
+	remote_pushdown = BooleanSetting(context, "pg_enable_remote_pushdown", true);
+	pool = std::make_shared<PgConnectionPool>(PgConnectionPool::CreateConfig(context), connection_string, attach_path);
+	{
+		auto connection = pool->Acquire();
+		version = connection->GetPostgresVersion(&context);
+	}
+	parallel_scans_supported = BooleanSetting(context, "pg_use_ctid_scan", true) && !UseTextProtocol(context) &&
+	                           GetQueryMode(context) != PgQueryMode::PLAIN_QUERY_BINARY && version.major_v >= 14;
+	if (version.type_v != PostgresInstanceType::REDSHIFT) {
+		// Redshift speaks a different SQL dialect
+		input.EnableQueryPushdown();
+	}
+	input.EnableConnect();
+	RegisterDatabase(this);
 }
 
 PgDatabase::~PgDatabase() {
+	UnregisterDatabase(this);
+	pool->Shutdown();
 }
 
 std::unique_ptr<PGConnection> PgDatabase::Connect() {
@@ -1854,13 +1936,120 @@ void PgDatabase::DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) 
 }
 
 void PgDatabase::OnDetach(Context &) {
-	pool.Clear();
+	pool->Shutdown();
 }
 
 uint64_t PgDatabase::GetDatabaseSize(DatabaseSizeInput &input) {
 	auto &transaction = input.GetTransaction().Cast<PgTransaction>();
 	auto result = transaction.Query(&input.GetContext(), "SELECT pg_database_size(current_database())");
 	return static_cast<uint64_t>(result->GetInt64(0, 0));
+}
+
+namespace {
+
+//! The connections the CONNECT sessions of a DuckDB connection run on, pinned in the pools of the databases
+struct PgConnectState final : public ContextState {
+	struct Session {
+		std::weak_ptr<PgConnectionPool> pool;
+		uint64_t connection_id;
+	};
+	std::mutex lock;
+	std::map<std::string, Session> sessions;
+
+	//! A session ends with DISCONNECT, a CONNECT to another database or the DETACH of its database: its connection
+	//! goes back to the pool, which resets it (temporary tables, settings, an open transaction)
+	void OnQueryEnd(Context &context, std::optional<std::string_view>) override {
+		std::vector<PgPooledConnection> ended;
+		try {
+			std::lock_guard<std::mutex> guard(lock);
+			if (sessions.empty()) {
+				return;
+			}
+			auto connected = VirtualCatalog::FindConnectedDatabase(context, POSTGRES_CATALOG_TYPE);
+			auto database = connected ? &connected->Cast<PgDatabase>() : nullptr;
+			for (auto entry = sessions.begin(); entry != sessions.end();) {
+				auto pool = entry->second.pool.lock();
+				if (pool && database && database->GetName() == entry->first && database->GetPoolPtr() == pool) {
+					++entry;
+					continue;
+				}
+				if (pool) {
+					try {
+						ended.push_back(pool->UnpinConnection(entry->second.connection_id));
+					} catch (...) {
+						// the connection was closed already
+					}
+				}
+				entry = sessions.erase(entry);
+			}
+		} catch (...) {
+			// checked again when the next query ends
+		}
+	}
+
+	~PgConnectState() override {
+		for (auto &session : sessions) {
+			auto pool = session.second.pool.lock();
+			if (!pool) {
+				continue;
+			}
+			try {
+				pool->UnpinConnection(session.second.connection_id);
+			} catch (...) {
+				// the connection was closed already
+			}
+		}
+	}
+};
+
+constexpr const char *CONNECT_STATE_KEY = "postgres_connect_session";
+
+} // namespace
+
+uint64_t PgDatabase::GetConnectSessionConnection(Context &context) {
+	auto &state = context.GetOrCreateState<PgConnectState>(
+	    CONNECT_STATE_KEY, [](Context &) { return std::unique_ptr<PgConnectState>(new PgConnectState()); });
+	std::lock_guard<std::mutex> guard(state.lock);
+	auto entry = state.sessions.find(name);
+	if (entry != state.sessions.end() && entry->second.pool.lock() == pool) {
+		return entry->second.connection_id;
+	}
+	// like postgres_pin_connection, the session does not wait for a free slot in the pool
+	auto connection = pool->ForceAcquire();
+	try {
+		if (read_only && version.type_v != PostgresInstanceType::REDSHIFT) {
+			// the statements of the session used to run in read-only transactions: keep the transactions of the
+			// session read-only (DISCARD ALL resets this when the connection is returned to the pool)
+			connection->Execute(&context, "SET default_transaction_read_only = on");
+		}
+	} catch (...) {
+		connection.Invalidate();
+		throw;
+	}
+	auto id = pool->PinConnection(std::move(connection));
+	state.sessions[name] = PgConnectState::Session {pool, id};
+	return id;
+}
+
+void PgDatabase::PushdownQuery(QueryPushdownInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto kind = input.GetKind();
+	if (kind == QueryPushdownInput::Kind::CONNECT) {
+		// the statements issued while CONNECT-ed run on the connection of the CONNECT session as written, outside of
+		// the transaction DuckDB runs them in: the client controls the transactions of the session
+		auto connection_id = GetConnectSessionConnection(context);
+		input.SetFunctionName("postgres_query");
+		input.AddArgument(Value::Create(factory, varchar_t(name)));
+		input.AddArgument(Value::Create(factory, varchar_t(std::string(input.GetSQL()))));
+		input.AddNamedArgument("suppress_dml_output", Value::Create(factory, true));
+		input.AddNamedArgument("connection", Value::Create(factory, static_cast<uint64_t>(connection_id)));
+		return;
+	}
+	if (kind != QueryPushdownInput::Kind::QUERY || !remote_pushdown) {
+		return;
+	}
+	PushdownRemoteQuery(input);
 }
 
 PgDatabase *PgDatabase::Find(Context &context, const std::string &database_name) {
@@ -1881,18 +2070,19 @@ static void PostgresScanToString(TableFunction::ToStringInput &input) {
 	if (!bind.table_name.empty()) {
 		input.Set("Table", bind.table_name);
 	}
-	std::string pushed;
-	for (auto &condition : bind.conditions) {
-		pushed += (pushed.empty() ? "" : " AND ") + condition;
+	std::string filters;
+	for (auto &filter : bind.display_filters) {
+		filters += (filters.empty() ? "" : "\n") + filter;
 	}
-	if (!pushed.empty()) {
-		input.Set("Filters", pushed);
+	if (!filters.empty()) {
+		input.Set("Filters", filters);
 	}
 }
 
 TableFunction CreatePostgresScanFunction(Factory &factory) {
 	auto function = TableFunction::Create(factory);
-	function.SetProjectionPushdown(true)
+	function.SetName("postgres_scan")
+	    .SetProjectionPushdown(true)
 	    .SetInitGlobalCallback(PostgresScanInitGlobal)
 	    .SetInitLocalCallback(PostgresScanInitLocal)
 	    .SetExecCallback(PostgresScanExec)

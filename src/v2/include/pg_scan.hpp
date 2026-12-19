@@ -38,8 +38,13 @@ struct PgScanBindData {
 	PgTypeConfig type_config;
 	//! The conditions of the filters pushed into the query
 	std::vector<std::string> conditions;
+	//! The accepted filters as EXPLAIN shows them, and the DuckDB names of the columns
+	std::vector<std::string> display_filters;
+	std::vector<std::string> display_names;
 	//! postgres_query / postgres_execute
 	bool use_transaction = true;
+	//! The connection pinned with postgres_pin_connection the query runs on, 0 for none
+	uint64_t pinned_connection_id = 0;
 	bool command_only = false;
 	bool clear_catalog_cache = false;
 	std::vector<std::string> preliminary_queries;
@@ -58,5 +63,9 @@ void PostgresScanPartitionData(TableFunction::PartitionDataInput &input);
 void PostgresScanFilterPushdown(TableFunction::FilterPushdownInput &input);
 
 void RegisterPostgresFunctions(Extension &extension, Factory &factory);
+void RegisterPostgresBinaryFunctions(Extension &extension, Factory &factory);
+
+//! Takes a pinned connection out of the pool of the database, for the duration of one call
+PgPooledConnection UnpinConnection(PgDatabase &database, uint64_t connection_id);
 
 } // namespace postgres_scanner

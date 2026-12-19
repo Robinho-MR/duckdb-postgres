@@ -124,6 +124,11 @@ public:
 	//! Whether a scan of the transaction was cancelled, the transaction cannot commit then
 	bool ResetStreamCancelled();
 
+	//! The checks and the reset of the connection pool
+	bool PingServer(const std::string &health_check_query);
+	bool IsAliveNoRoundTrip();
+	void Reset(const std::string &health_check_query);
+
 	PostgresVersion GetPostgresVersion(Context *context);
 	//! The text of an error of a result (or of the connection)
 	static std::string GetErrorMessage(PGresult *result, PGconn *conn);

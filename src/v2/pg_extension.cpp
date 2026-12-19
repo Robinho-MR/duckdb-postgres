@@ -121,6 +121,13 @@ void ValidatePoolAcquireMode(CustomOption::UpdateInput &input) {
 	if (mode != "force" && mode != "wait" && mode != "try") {
 		throw InvalidInputException("Invalid pool acquire mode, must be one of: 'force', 'wait', 'try'");
 	}
+	if (mode != "force") {
+		auto pool_size = UnsignedSetting(input.GetContext(), "pg_pool_max_connections");
+		if (pool_size && *pool_size == 0) {
+			throw InvalidInputException("pg_pool_pool_acquire_mode='" + mode +
+			                            "' requires pg_pool_max_connections > 0 (pooling enabled)");
+		}
+	}
 }
 
 uint64_t DefaultPoolSize() {
@@ -134,6 +141,7 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	auto &factory = context.GetFactory();
 
 	RegisterPostgresFunctions(extension, factory);
+	RegisterPostgresBinaryFunctions(extension, factory);
 
 	auto log_type = LogType::Create(factory);
 	log_type.SetName(POSTGRES_QUERY_LOG_TYPE)
