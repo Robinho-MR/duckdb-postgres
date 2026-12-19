@@ -1,0 +1,2096 @@
+#include "pg_catalog.hpp"
+
+#include <algorithm>
+#include <set>
+
+#include "pg_scan.hpp"
+#include "pg_writer.hpp"
+
+#include <cstring>
+#include <random>
+
+namespace postgres_scanner {
+
+PgQueryMode GetQueryMode(Context &context) {
+	auto mode = StringSetting(context, "pg_query_mode");
+	if (!mode) {
+		return PgQueryMode::AUTO;
+	}
+	auto lower = pgutil::Lower(*mode);
+	if (lower == "copy_binary") {
+		return PgQueryMode::COPY_BINARY;
+	}
+	if (lower == "plain_query_binary") {
+		return PgQueryMode::PLAIN_QUERY_BINARY;
+	}
+	if (lower == "plain_query_text") {
+		return PgQueryMode::PLAIN_QUERY_TEXT;
+	}
+	return PgQueryMode::AUTO;
+}
+
+std::string ViewTableName(const std::string &view_name) {
+	return "__postgres_view__" + view_name;
+}
+
+static const char VIEW_TABLE_PREFIX[] = "__postgres_view__";
+
+//===--------------------------------------------------------------------===//
+// The attached databases
+//===--------------------------------------------------------------------===//
+static std::mutex &RegistryLock() {
+	static std::mutex *lock = new std::mutex();
+	return *lock;
+}
+
+static std::set<PgDatabase *> &Registry() {
+	static std::set<PgDatabase *> *registry = new std::set<PgDatabase *>();
+	return *registry;
+}
+
+static void RegisterDatabase(PgDatabase *database) {
+	std::lock_guard<std::mutex> guard(RegistryLock());
+	Registry().insert(database);
+}
+
+static void UnregisterDatabase(PgDatabase *database) {
+	std::lock_guard<std::mutex> guard(RegistryLock());
+	Registry().erase(database);
+}
+
+std::vector<PgDatabase *> PgDatabase::ListAttached(Context &context) {
+	std::vector<PgDatabase *> candidates;
+	{
+		std::lock_guard<std::mutex> guard(RegistryLock());
+		candidates.assign(Registry().begin(), Registry().end());
+	}
+	std::vector<PgDatabase *> result;
+	for (auto database : candidates) {
+		if (Find(context, database->GetName()) == database) {
+			result.push_back(database);
+		}
+	}
+	std::sort(result.begin(), result.end(), [](PgDatabase *a, PgDatabase *b) { return a->GetName() < b->GetName(); });
+	return result;
+}
+
+//===--------------------------------------------------------------------===//
+// Connection pool
+//===--------------------------------------------------------------------===//
+PgConnectionPool::PgConnectionPool(dbconnector::pool::ConnectionPoolConfig config, std::string connection_string_p,
+                                   std::string attach_path_p)
+    : dbconnector::pool::ConnectionPool<PGConnection>(std::move(config)),
+      connection_string(std::move(connection_string_p)), attach_path(std::move(attach_path_p)) {
+}
+
+PgConnectionPool::~PgConnectionPool() = default;
+
+bool PgConnectionPool::TryGetConnection(PgPooledConnection &connection) {
+	PgPooledConnection acquired = PoolEnabled() ? TryAcquire() : ForceAcquire();
+	if (!acquired) {
+		return false;
+	}
+	connection = std::move(acquired);
+	return true;
+}
+
+std::unique_ptr<PGConnection> PgConnectionPool::CreateNewConnection() {
+	return PGConnection::Open(connection_string, attach_path);
+}
+
+bool PgConnectionPool::CheckConnectionHealthy(PGConnection &conn) {
+	return conn.IsOpen() && conn.PingServer(GetHealthCheckQuery());
+}
+
+bool PgConnectionPool::CheckConnectionAliveNoRoundTrip(PGConnection &conn) {
+	return conn.IsAliveNoRoundTrip();
+}
+
+void PgConnectionPool::ResetConnection(PGConnection &conn) {
+	conn.Reset(GetHealthCheckQuery());
+}
+
+dbconnector::pool::ConnectionPoolConfig PgConnectionPool::CreateConfig(Context &context) {
+	dbconnector::pool::ConnectionPoolConfig config;
+	auto acquire_mode = StringSetting(context, "pg_pool_acquire_mode");
+	if (acquire_mode && !acquire_mode->empty()) {
+		config.acquire_mode = dbconnector::pool::AcquireModeHelpers::FromString(*acquire_mode);
+	}
+	auto unsigned_setting = [&](const char *name, uint64_t default_value) {
+		auto value = UnsignedSetting(context, name);
+		return value ? *value : default_value;
+	};
+	config.max_connections = unsigned_setting("pg_pool_max_connections", config.max_connections);
+	config.wait_timeout_millis = unsigned_setting("pg_pool_wait_timeout_millis", config.wait_timeout_millis);
+	config.tl_cache_enabled = BooleanSetting(context, "pg_pool_enable_thread_local_cache", config.tl_cache_enabled);
+	config.max_lifetime_millis = unsigned_setting("pg_pool_max_lifetime_millis", config.max_lifetime_millis);
+	config.idle_timeout_millis = unsigned_setting("pg_pool_idle_timeout_millis", config.idle_timeout_millis);
+	config.start_reaper_thread = BooleanSetting(context, "pg_pool_enable_reaper_thread", config.start_reaper_thread);
+	auto health_check = StringSetting(context, "pg_pool_health_check_query");
+	if (health_check) {
+		config.health_check_query = *health_check;
+	}
+	config.alive_bypass_window_millis =
+	    unsigned_setting("pg_pool_alive_bypass_window_millis", config.alive_bypass_window_millis);
+	return config;
+}
+
+//===--------------------------------------------------------------------===//
+// Result streams
+//===--------------------------------------------------------------------===//
+PgResultStream::PgResultStream(PGConnection &connection, PgTransaction *transaction, bool copy, int result_format)
+    : connection(connection), transaction(transaction), copy(copy), result_format(result_format) {
+}
+
+PgResultStream::~PgResultStream() {
+	ReleaseBuffer();
+	if (transaction) {
+		transaction->ReleaseStream(*this);
+	}
+}
+
+void PgResultStream::ReleaseBuffer() {
+	if (pq_buffer) {
+		PQfreemem(pq_buffer);
+		pq_buffer = nullptr;
+	}
+}
+
+void PgResultStream::Begin(Context *context, const std::string &query) {
+	if (transaction) {
+		transaction->BeginStream(context, *this, query);
+		return;
+	}
+	BeginLocked(context, query);
+}
+
+void PgResultStream::BeginLocked(Context *context, const std::string &query) {
+	std::lock_guard<std::mutex> guard(lock);
+	if (copy) {
+		connection.BeginCopyFrom(context, query);
+	} else {
+		connection.BeginStream(context, query, result_format);
+	}
+	active = true;
+}
+
+bool PgResultStream::NextCopyRow(Context *context, const char *&data, idx_t &size) {
+	std::lock_guard<std::mutex> guard(lock);
+	ReleaseBuffer();
+	if (detached) {
+		if (buffered_rows.empty()) {
+			return false;
+		}
+		current_row = std::move(buffered_rows.front());
+		buffered_rows.pop_front();
+		data = current_row.data();
+		size = current_row.size();
+		return true;
+	}
+	if (!active) {
+		return false;
+	}
+	char *buffer = nullptr;
+	int length = 0;
+	if (!connection.ReadCopyData(context, buffer, length)) {
+		active = false;
+		return false;
+	}
+	pq_buffer = buffer;
+	data = buffer;
+	size = static_cast<idx_t>(length);
+	return true;
+}
+
+std::unique_ptr<PGResult> PgResultStream::NextChunk(Context *context) {
+	std::lock_guard<std::mutex> guard(lock);
+	if (detached) {
+		if (buffered_chunks.empty()) {
+			return nullptr;
+		}
+		auto result = std::move(buffered_chunks.front());
+		buffered_chunks.pop_front();
+		return result;
+	}
+	if (!active) {
+		return nullptr;
+	}
+	auto result = connection.NextChunk(context);
+	if (!result) {
+		active = false;
+	}
+	return result;
+}
+
+void PgResultStream::Detach(Context *context) {
+	std::lock_guard<std::mutex> guard(lock);
+	if (detached) {
+		return;
+	}
+	detached = true;
+	if (!active) {
+		return;
+	}
+	// the rest of the rows are buffered: the connection is needed for something else
+	if (copy) {
+		char *buffer = nullptr;
+		int length = 0;
+		while (connection.ReadCopyData(context, buffer, length)) {
+			buffered_rows.emplace_back(buffer, static_cast<size_t>(length));
+			PQfreemem(buffer);
+			buffer = nullptr;
+		}
+	} else {
+		while (auto result = connection.NextChunk(context)) {
+			buffered_chunks.push_back(std::move(result));
+		}
+	}
+	active = false;
+}
+
+//===--------------------------------------------------------------------===//
+// Transaction
+//===--------------------------------------------------------------------===//
+PgTransaction::PgTransaction(PgDatabase &database, bool read_only) : database(database), read_only(read_only) {
+}
+
+PgTransaction::~PgTransaction() {
+}
+
+void PgTransaction::Commit(Context &context) {
+	std::lock_guard<std::recursive_mutex> guard(connection_lock);
+	if (active_stream) {
+		active_stream->Detach(&context);
+		active_stream = nullptr;
+	}
+	if (!connection || !started) {
+		return;
+	}
+	started = false;
+	// the commit is not cancelled when the query is interrupted: its outcome would be unknown
+	auto result = connection->QueryNoInterrupt(&context, "COMMIT");
+	// Postgres ends a failed transaction with a rollback and reports that in the command tag only
+	bool stream_cancelled = connection->ResetStreamCancelled();
+	if (stream_cancelled && pgutil::CIEquals(PQcmdStatus(result->res), "ROLLBACK")) {
+		ThrowError(ErrorCode::TRANSACTION, "the transaction was rolled back by the Postgres server: one of its "
+		                                   "queries was cancelled when the query was interrupted");
+	}
+	connection = PgPooledConnection();
+}
+
+void PgTransaction::Rollback(Context &context) {
+	std::lock_guard<std::recursive_mutex> guard(connection_lock);
+	active_stream = nullptr;
+	if (!connection) {
+		return;
+	}
+	// nothing that still runs on the connection is needed, do not wait for it to complete
+	connection->CancelActiveCommand();
+	connection->ResetStreamCancelled();
+	if (started) {
+		started = false;
+		if (connection->IsOpen()) {
+			try {
+				connection->QueryNoInterrupt(&context, "ROLLBACK");
+			} catch (...) {
+				connection.Invalidate();
+				connection = PgPooledConnection();
+				return;
+			}
+		}
+	}
+	connection = PgPooledConnection();
+}
+
+void PgTransaction::BeginStream(Context *context, PgResultStream &stream, const std::string &query) {
+	PGConnection *con;
+	auto guard = LockConnection(context, con);
+	stream.BeginLocked(context, query);
+	active_stream = &stream;
+}
+
+std::unique_lock<std::recursive_mutex> PgTransaction::LockConnection(Context *context, PGConnection *&result) {
+	std::unique_lock<std::recursive_mutex> guard(connection_lock);
+	if (active_stream) {
+		active_stream->Detach(context);
+		active_stream = nullptr;
+	}
+	if (!connection) {
+		connection = database.GetPool().Acquire();
+	}
+	if (!started) {
+		started = true;
+		connection->Execute(context, database.BeginTransactionQuery());
+	}
+	result = &connection.GetConnection();
+	return guard;
+}
+
+void PgTransaction::ReleaseStream(PgResultStream &stream) {
+	std::lock_guard<std::recursive_mutex> guard(connection_lock);
+	if (active_stream == &stream) {
+		active_stream = nullptr;
+	}
+}
+
+PGConnection &PgTransaction::GetConnection(Context *context) {
+	PGConnection *result;
+	auto guard = LockConnection(context, result);
+	return *result;
+}
+
+std::unique_ptr<PGResult> PgTransaction::Query(Context *context, const std::string &query) {
+	std::lock_guard<std::recursive_mutex> guard(connection_lock);
+	if (active_stream) {
+		active_stream->Detach(context);
+		active_stream = nullptr;
+	}
+	if (!connection) {
+		connection = database.GetPool().Acquire();
+	}
+	if (!started) {
+		// the transaction begins with the first query, in the same round trip
+		started = true;
+		return connection->Query(context, database.BeginTransactionQuery() + ";\n" + query);
+	}
+	return connection->Query(context, query);
+}
+
+std::vector<std::unique_ptr<PGResult>> PgTransaction::ExecuteQueries(Context *context, const std::string &queries) {
+	std::lock_guard<std::recursive_mutex> guard(connection_lock);
+	if (active_stream) {
+		active_stream->Detach(context);
+		active_stream = nullptr;
+	}
+	if (!connection) {
+		connection = database.GetPool().Acquire();
+	}
+	if (!started) {
+		started = true;
+		return connection->ExecuteQueries(context, database.BeginTransactionQuery() + ";\n" + queries);
+	}
+	return connection->ExecuteQueries(context, queries);
+}
+
+VirtualCatalogEntry &PgTransaction::Keep(std::unique_ptr<VirtualCatalogEntry> entry) {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	owned_entries.push_back(std::move(entry));
+	return *owned_entries.back();
+}
+
+void PgTransaction::ClearCache() {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	// the entries stay alive until the transaction ends: DuckDB may still use them
+	// the schema objects are kept: DuckDB identifies the entries of a schema by its object
+	schemas_loaded = false;
+	schema_names.clear();
+	tables.clear();
+	view_tables.clear();
+	tables_listed.clear();
+	indexes.clear();
+	index_entries.clear();
+	types_loaded = false;
+	custom_types.clear();
+}
+
+void PgTransaction::ClearSchemaCache(const std::string &schema) {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	tables.erase(schema);
+	view_tables.erase(schema);
+	tables_listed.erase(schema);
+	indexes.erase(schema);
+	index_entries.erase(schema);
+}
+
+const std::vector<std::string> &PgTransaction::GetSchemaNames(Context &context) {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	if (schemas_loaded) {
+		return schema_names;
+	}
+	std::string query = "SELECT nspname FROM pg_namespace";
+	auto &filter = database.GetSchemaFilter();
+	if (!filter.empty()) {
+		query += " WHERE nspname IN (" + pgutil::WriteLiteralsCommaSeparated(filter) + ")";
+	}
+	query += " ORDER BY oid";
+	auto result = Query(&context, query);
+	schema_names.clear();
+	for (idx_t row = 0; row < result->Count(); row++) {
+		schema_names.push_back(result->GetString(row, 0));
+	}
+	schemas_loaded = true;
+	return schema_names;
+}
+
+PgSchema *PgTransaction::GetSchema(Context &context, const std::string &name) {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	auto &names = GetSchemaNames(context);
+	std::string found;
+	for (auto &schema_name : names) {
+		if (schema_name == name) {
+			found = schema_name;
+			break;
+		}
+	}
+	if (found.empty()) {
+		for (auto &schema_name : names) {
+			if (pgutil::CIEquals(schema_name, name)) {
+				found = schema_name;
+				break;
+			}
+		}
+	}
+	if (found.empty()) {
+		return nullptr;
+	}
+	auto entry = schemas.find(found);
+	if (entry != schemas.end()) {
+		return entry->second;
+	}
+	auto &schema = Keep(std::make_unique<PgSchema>(database, found)).Cast<PgSchema>();
+	schemas[found] = &schema;
+	return &schema;
+}
+
+std::string PgTransaction::GetTemporarySchema(Context &context) {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	if (!temporary_schema.empty()) {
+		return temporary_schema;
+	}
+	const char *query = "SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()";
+	auto result = Query(&context, query);
+	if (result->Count() == 0) {
+		// the temporary schema is created with the first temporary table
+		Execute(&context, "CREATE TEMPORARY TABLE IF NOT EXISTS __internal_temporary_table(i INTEGER)");
+		result = Query(&context, query);
+		schemas_loaded = false;
+	}
+	if (result->Count() > 0) {
+		temporary_schema = result->GetString(0, 0);
+	}
+	return temporary_schema;
+}
+
+//===--------------------------------------------------------------------===//
+// Types
+//===--------------------------------------------------------------------===//
+namespace {
+
+struct CompositeField {
+	std::string name;
+	PgTypeData type;
+};
+
+} // namespace
+
+void PgTransaction::LoadTypes(Context &context) {
+	if (types_loaded) {
+		return;
+	}
+	types_loaded = true;
+	auto config = PgTypeConfig::FromContext(context);
+	auto results = ExecuteQueries(&context, R"(
+SELECT n.nspname, t.typname, e.enumlabel
+FROM pg_enum e JOIN pg_type t ON e.enumtypid = t.oid JOIN pg_namespace n ON t.typnamespace = n.oid
+ORDER BY n.oid, t.oid, e.enumsortorder;
+SELECT n.nspname, t.typname, a.attname, at.typname, an.nspname, a.atttypmod, a.attndims
+FROM pg_type t
+JOIN pg_namespace n ON t.typnamespace = n.oid
+JOIN pg_class c ON c.oid = t.typrelid
+JOIN pg_attribute a ON a.attrelid = c.oid
+JOIN pg_type at ON a.atttypid = at.oid
+JOIN pg_namespace an ON at.typnamespace = an.oid
+WHERE t.typtype = 'c' AND c.relkind = 'c' AND a.attnum > 0 AND NOT a.attisdropped
+ORDER BY n.oid, t.oid, a.attnum;
+)");
+	if (results.size() != 2) {
+		ThrowError(ErrorCode::INTERNAL, "Postgres: expected two results for the queries that load the types");
+	}
+	auto &enums = *results[0];
+	std::vector<std::string> values;
+	for (idx_t row = 0; row < enums.Count(); row++) {
+		values.push_back(enums.GetString(row, 2));
+		bool last = row + 1 == enums.Count() || enums.GetString(row + 1, 0) != enums.GetString(row, 0) ||
+		            enums.GetString(row + 1, 1) != enums.GetString(row, 1);
+		if (last) {
+			custom_types[{enums.GetString(row, 0), enums.GetString(row, 1)}] = PgType::Enum(std::move(values));
+			values.clear();
+		}
+	}
+	// composite types, whose fields can have custom types too
+	std::map<std::pair<std::string, std::string>, std::vector<CompositeField>> composites;
+	auto &fields = *results[1];
+	for (idx_t row = 0; row < fields.Count(); row++) {
+		CompositeField field;
+		field.name = fields.GetString(row, 2);
+		field.type.type_name = fields.GetString(row, 3);
+		field.type.type_schema = fields.GetString(row, 4);
+		field.type.type_modifier = fields.GetInt64(row, 5);
+		field.type.array_dimensions = fields.GetInt64(row, 6);
+		composites[{fields.GetString(row, 0), fields.GetString(row, 1)}].push_back(std::move(field));
+	}
+	std::map<std::pair<std::string, std::string>, bool> resolving;
+	std::function<const PgType *(const std::string &, const std::string &)> lookup;
+	lookup = [&](const std::string &schema, const std::string &name) -> const PgType * {
+		auto key = std::make_pair(schema, name);
+		auto existing = custom_types.find(key);
+		if (existing != custom_types.end()) {
+			return &existing->second;
+		}
+		auto composite = composites.find(key);
+		if (composite == composites.end() || resolving[key]) {
+			return nullptr;
+		}
+		resolving[key] = true;
+		std::vector<std::string> names;
+		std::vector<PgType> children;
+		for (auto &field : composite->second) {
+			names.push_back(field.name);
+			children.push_back(PostgresTypeToDuckDB(config, field.type, lookup));
+		}
+		custom_types[key] = PgType::Struct(std::move(names), std::move(children));
+		return &custom_types[key];
+	};
+	for (auto &composite : composites) {
+		lookup(composite.first.first, composite.first.second);
+	}
+}
+
+const PgType *PgTransaction::LookupType(Context &context, const std::string &schema, const std::string &name) {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	LoadTypes(context);
+	auto entry = custom_types.find({schema, name});
+	return entry == custom_types.end() ? nullptr : &entry->second;
+}
+
+//===--------------------------------------------------------------------===//
+// Tables
+//===--------------------------------------------------------------------===//
+static std::string ColumnDefaultExpression(const PostgresVersion &version) {
+	std::string result = "CASE";
+	if (version.AtLeast(12)) {
+		result += " WHEN pg_attribute.attgenerated <> '' THEN 'g'";
+	}
+	if (version.AtLeast(10)) {
+		result += " WHEN pg_attribute.attidentity <> '' THEN 'd'";
+	}
+	result += " WHEN pg_attribute.atthasdef THEN 'd' END";
+	return result;
+}
+
+std::vector<PgTableInfo> PgTransaction::LoadTables(Context &context, const std::string &schema,
+                                                   const std::string &table) {
+	bool information_schema = BooleanSetting(context, "pg_use_information_schema_introspection", false);
+	std::string query;
+	if (information_schema) {
+		query = R"(
+SELECT c.table_name, CASE WHEN t.table_type = 'VIEW' THEN 'v' ELSE 'r' END, 0, column_name, data_type, data_type,
+    -1, 0, ordinal_position, is_nullable = 'NO', c.table_schema, NULL, NULL,
+    CASE WHEN column_default IS NOT NULL THEN 'd' END, NULL, NULL, NULL, NULL
+FROM information_schema.columns c
+JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+WHERE c.table_schema = ${SCHEMA}${CONDITION}
+ORDER BY c.table_name, ordinal_position;
+)";
+		query = pgutil::Replace(query, "${CONDITION}",
+		                        table.empty() ? std::string() : " AND c.table_name = " + pgutil::WriteLiteral(table));
+	} else {
+		query = R"(
+SELECT relname, relkind, relpages, attname, format_type(atttypid, atttypmod), pg_type.typname, atttypmod,
+    pg_attribute.attndims, attnum, attnotnull, type_ns.nspname, col_desc.description, tbl_desc.description,
+    ${COLUMN_DEFAULT}, (relkind = 'p' OR relhassubclass), NULL::oid, NULL::text, NULL::text
+FROM pg_class
+JOIN pg_namespace ON relnamespace = pg_namespace.oid
+JOIN pg_attribute ON pg_class.oid = pg_attribute.attrelid
+JOIN pg_type ON atttypid = pg_type.oid
+JOIN pg_namespace type_ns ON pg_type.typnamespace = type_ns.oid
+LEFT JOIN pg_description col_desc ON col_desc.objoid = pg_class.oid AND col_desc.objsubid = pg_attribute.attnum
+    AND col_desc.classoid = 'pg_class'::regclass
+LEFT JOIN pg_description tbl_desc ON tbl_desc.objoid = pg_class.oid AND tbl_desc.objsubid = 0
+    AND tbl_desc.classoid = 'pg_class'::regclass
+WHERE attnum > 0 AND NOT attisdropped AND relkind IN ('r', 'v', 'm', 'f', 'p')
+    AND pg_namespace.nspname = ${SCHEMA}${CONDITION}
+UNION ALL
+SELECT relname, relkind, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    pg_constraint.oid, contype::text, conkey::text
+FROM pg_class
+JOIN pg_namespace ON relnamespace = pg_namespace.oid
+JOIN pg_constraint ON pg_class.oid = pg_constraint.conrelid
+WHERE relkind IN ('r', 'v', 'm', 'f', 'p') AND contype IN ('p', 'u')
+    AND pg_namespace.nspname = ${SCHEMA}${CONDITION}
+ORDER BY 1, 9, 16;
+)";
+		query = pgutil::Replace(query, "${COLUMN_DEFAULT}", ColumnDefaultExpression(database.GetVersion()));
+		query = pgutil::Replace(query, "${CONDITION}",
+		                        table.empty() ? std::string() : " AND relname = " + pgutil::WriteLiteral(table));
+	}
+	query = pgutil::Replace(query, "${SCHEMA}", pgutil::WriteLiteral(schema));
+	auto result = Query(&context, query);
+	auto config = PgTypeConfig::FromContext(context);
+	PgCustomTypeLookup lookup = [&](const std::string &type_schema, const std::string &type_name) {
+		return LookupType(context, type_schema, type_name);
+	};
+	std::vector<PgTableInfo> tables;
+	std::map<int64_t, idx_t> attnum_to_column;
+	for (idx_t row = 0; row < result->Count(); row++) {
+		auto table_name = result->GetString(row, 0);
+		if (tables.empty() || tables.back().name != table_name) {
+			PgTableInfo info;
+			info.schema = schema;
+			info.name = table_name;
+			info.is_view = result->GetString(row, 1) == "v";
+			info.pages = result->IsNull(row, 2) ? 0 : result->GetInt64(row, 2);
+			info.has_children = result->IsNull(row, 14) ? information_schema : result->GetBool(row, 14);
+			if (!result->IsNull(row, 12)) {
+				info.comment = result->GetString(row, 12);
+			}
+			tables.push_back(std::move(info));
+			attnum_to_column.clear();
+		}
+		auto &info = tables.back();
+		if (result->IsNull(row, 3)) {
+			// a constraint
+			auto contype = result->GetString(row, 16);
+			auto conkey = result->GetString(row, 17);
+			if (conkey.size() < 2 || conkey.front() != '{' || conkey.back() != '}') {
+				continue;
+			}
+			std::string columns;
+			bool valid = true;
+			for (auto &key : pgutil::Split(conkey.substr(1, conkey.size() - 2), ',')) {
+				auto column = attnum_to_column.find(std::stoll(key));
+				if (column == attnum_to_column.end()) {
+					valid = false;
+					break;
+				}
+				columns += (columns.empty() ? "" : ", ") + RenderQuotedIdentifier(info.columns[column->second].name);
+			}
+			if (valid) {
+				info.constraints.push_back((contype == "p" ? "PRIMARY KEY (" : "UNIQUE (") + columns + ")");
+			}
+			continue;
+		}
+		PgColumnInfo column;
+		column.pg_name = result->GetString(row, 3);
+		column.pg_type_sql = result->GetString(row, 4);
+		PgTypeData type_data;
+		type_data.type_name =
+		    information_schema ? DataTypeToTypeName(result->GetString(row, 5)) : result->GetString(row, 5);
+		type_data.type_modifier = result->GetInt64(row, 6);
+		type_data.array_dimensions = result->GetInt64(row, 7);
+		if (!result->IsNull(row, 10)) {
+			type_data.type_schema = result->GetString(row, 10);
+		}
+		type_data.redshift = database.GetVersion().type_v == PostgresInstanceType::REDSHIFT;
+		column.type = PostgresTypeToDuckDB(config, type_data, lookup);
+		column.not_null = result->GetBool(row, 9);
+		if (!result->IsNull(row, 11)) {
+			column.comment = result->GetString(row, 11);
+		}
+		if (!result->IsNull(row, 13)) {
+			column.default_kind = result->GetString(row, 13) == "g" ? 'g' : 'd';
+		}
+		// DuckDB matches column names case-insensitively
+		column.name = column.pg_name;
+		for (idx_t suffix = 1;; suffix++) {
+			bool duplicate = false;
+			for (auto &existing : info.columns) {
+				if (pgutil::CIEquals(existing.name, column.name)) {
+					duplicate = true;
+					break;
+				}
+			}
+			if (!duplicate) {
+				break;
+			}
+			column.name = column.pg_name + "_" + std::to_string(suffix);
+		}
+		attnum_to_column[result->GetInt64(row, 8)] = info.columns.size();
+		info.columns.push_back(std::move(column));
+	}
+	return tables;
+}
+
+static std::string QuotedDuckName(const std::string &catalog, const std::string &schema, const std::string &name) {
+	return RenderQuotedIdentifier(catalog) + "." + RenderQuotedIdentifier(schema) + "." + RenderQuotedIdentifier(name);
+}
+
+VirtualCatalogEntry &PgTransaction::BuildEntry(Context &context, PgSchema &schema, PgTableInfo table_info,
+                                               bool as_view_table) {
+	auto &factory = context.GetFactory();
+	if (table_info.is_view && !as_view_table) {
+		VirtualViewInfo info(table_info.name, "SELECT * FROM " + QuotedDuckName(database.GetName(), schema.GetPgName(),
+		                                                                        ViewTableName(table_info.name)));
+		for (auto &column : table_info.columns) {
+			info.AddColumnAlias(column.name);
+			if (!column.comment.empty()) {
+				info.SetColumnComment(column.name, column.comment);
+			}
+		}
+		if (!table_info.comment.empty()) {
+			info.SetComment(table_info.comment);
+		}
+		return Keep(std::make_unique<VirtualViewEntry>(schema, info));
+	}
+	VirtualTableInfo info(as_view_table ? ViewTableName(table_info.name) : table_info.name);
+	for (idx_t i = 0; i < table_info.columns.size(); i++) {
+		auto &column = table_info.columns[i];
+		info.AddColumn(column.name, column.type.ToLogicalType(factory));
+		if (column.not_null) {
+			info.SetColumnNotNull(i);
+		}
+		if (column.default_kind == 'd') {
+			info.SetColumnValue(i, VirtualTableInfo::ColumnValue::REMOTE_DEFAULT);
+		} else if (column.default_kind == 'g') {
+			info.SetColumnValue(i, VirtualTableInfo::ColumnValue::REMOTE_GENERATED);
+		}
+		if (!column.comment.empty()) {
+			info.SetColumnComment(i, column.comment);
+		}
+	}
+	if (!as_view_table) {
+		for (auto &constraint : table_info.constraints) {
+			info.AddConstraint(constraint);
+		}
+		if (!table_info.comment.empty()) {
+			info.SetComment(table_info.comment);
+		}
+		info.SetRowId();
+		bool table_oid = table_info.has_children && database.GetVersion().type_v != PostgresInstanceType::REDSHIFT;
+		if (table_oid) {
+			auto tableoid = info.AddVirtualColumn("tableoid", factory.ParseType("BIGINT"));
+			info.SetRowIdentity({VirtualTableInfo::ROW_ID_COLUMN, tableoid});
+		}
+	}
+	info.SetScanFunction(database.GetScanFunction());
+	return Keep(std::make_unique<PgTable>(schema, info, std::move(table_info)));
+}
+
+VirtualCatalogEntry *PgTransaction::GetTable(Context &context, PgSchema &schema, const std::string &name) {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	auto &schema_tables = tables[schema.GetPgName()];
+	auto entry = schema_tables.find(name);
+	if (entry != schema_tables.end()) {
+		return entry->second;
+	}
+	if (tables_listed[schema.GetPgName()]) {
+		// every table was read: a name that differs in case only
+		for (auto &table : schema_tables) {
+			if (table.second && pgutil::CIEquals(table.first, name)) {
+				return table.second;
+			}
+		}
+		return nullptr;
+	}
+	auto infos = LoadTables(context, schema.GetPgName(), name);
+	if (infos.empty()) {
+		// Postgres names are case-sensitive, DuckDB names are not: look for a name that differs in case only
+		std::string match;
+		auto all = LoadTables(context, schema.GetPgName(), std::string());
+		for (auto &info : all) {
+			if (pgutil::CIEquals(info.name, name)) {
+				match = info.name;
+				infos.push_back(std::move(info));
+				break;
+			}
+		}
+		if (infos.empty()) {
+			schema_tables[name] = nullptr;
+			return nullptr;
+		}
+	}
+	auto table_name = infos[0].name;
+	auto &result = BuildEntry(context, schema, std::move(infos[0]), false);
+	schema_tables[table_name] = &result;
+	schema_tables[name] = &result;
+	return &result;
+}
+
+VirtualCatalogEntry *PgTransaction::GetViewTable(Context &context, PgSchema &schema, const std::string &name) {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	auto &schema_views = view_tables[schema.GetPgName()];
+	auto entry = schema_views.find(name);
+	if (entry != schema_views.end()) {
+		return entry->second;
+	}
+	auto infos = LoadTables(context, schema.GetPgName(), name);
+	if (infos.empty() || !infos[0].is_view) {
+		schema_views[name] = nullptr;
+		return nullptr;
+	}
+	auto &result = BuildEntry(context, schema, std::move(infos[0]), true);
+	schema_views[name] = &result;
+	return &result;
+}
+
+std::vector<VirtualCatalogEntry *> PgTransaction::ListTables(Context &context, PgSchema &schema) {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	auto &schema_tables = tables[schema.GetPgName()];
+	std::vector<VirtualCatalogEntry *> result;
+	if (!tables_listed[schema.GetPgName()]) {
+		auto infos = LoadTables(context, schema.GetPgName(), std::string());
+		std::map<std::string, VirtualCatalogEntry *> loaded;
+		for (auto &info : infos) {
+			auto existing = schema_tables.find(info.name);
+			if (existing != schema_tables.end() && existing->second) {
+				loaded[info.name] = existing->second;
+				continue;
+			}
+			auto table_name = info.name;
+			loaded[table_name] = &BuildEntry(context, schema, std::move(info), false);
+		}
+		schema_tables = std::move(loaded);
+		tables_listed[schema.GetPgName()] = true;
+	}
+	for (auto &entry : schema_tables) {
+		if (entry.second) {
+			result.push_back(entry.second);
+		}
+	}
+	return result;
+}
+
+std::vector<std::pair<std::string, std::string>> PgTransaction::ListIndexes(Context &context, PgSchema &schema) {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	auto entry = indexes.find(schema.GetPgName());
+	if (entry != indexes.end()) {
+		return entry->second;
+	}
+	std::vector<std::pair<std::string, std::string>> result;
+	if (!BooleanSetting(context, "pg_use_information_schema_introspection", false)) {
+		auto rows = Query(&context, "SELECT tablename, indexname FROM pg_indexes WHERE schemaname = " +
+		                                pgutil::WriteLiteral(schema.GetPgName()) + " ORDER BY indexname");
+		for (idx_t row = 0; row < rows->Count(); row++) {
+			result.emplace_back(rows->GetString(row, 0), rows->GetString(row, 1));
+		}
+	}
+	indexes[schema.GetPgName()] = result;
+	return result;
+}
+
+VirtualIndexEntry *PgTransaction::GetIndex(Context &context, PgSchema &schema, const std::string &name) {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	auto &schema_indexes = index_entries[schema.GetPgName()];
+	auto existing = schema_indexes.find(name);
+	if (existing != schema_indexes.end()) {
+		return existing->second;
+	}
+	VirtualIndexEntry *result = nullptr;
+	for (auto &index : ListIndexes(context, schema)) {
+		if (index.second != name) {
+			continue;
+		}
+		auto table = GetTable(context, schema, index.first);
+		if (!table || !dynamic_cast<PgTable *>(table)) {
+			break;
+		}
+		auto &pg_table = table->Cast<PgTable>();
+		auto &columns = pg_table.GetInfo().columns;
+		if (columns.empty()) {
+			break;
+		}
+		// the expressions of the index are not read: the index names the first column of the table
+		auto sql = "CREATE INDEX " + RenderQuotedIdentifier(name) + " ON " + RenderQuotedIdentifier(index.first) +
+		           " (" + RenderQuotedIdentifier(columns[0].name) + ")";
+		result = &Keep(std::make_unique<VirtualIndexEntry>(pg_table, sql)).Cast<VirtualIndexEntry>();
+		break;
+	}
+	schema_indexes[name] = result;
+	return result;
+}
+
+//===--------------------------------------------------------------------===//
+// Schema
+//===--------------------------------------------------------------------===//
+PgSchema::PgSchema(PgDatabase &database, const std::string &name) : VirtualSchemaEntry(database, name), pg_name(name) {
+}
+
+PgDatabase &PgSchema::GetPgDatabase() {
+	return GetDatabase().Cast<PgDatabase>();
+}
+
+static PgTransaction &GetPgTransaction(detail::VirtualCatalogInput &input) {
+	return input.GetTransaction().Cast<PgTransaction>();
+}
+
+VirtualCatalogEntry *PgSchema::FindTable(TableFindInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	auto name = std::string(input.GetName());
+	if (pgutil::StartsWith(name, VIEW_TABLE_PREFIX)) {
+		return transaction.GetViewTable(input.GetContext(), *this, name.substr(strlen(VIEW_TABLE_PREFIX)));
+	}
+	return transaction.GetTable(input.GetContext(), *this, name);
+}
+
+void PgSchema::ListTables(TableListInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	for (auto entry : transaction.ListTables(input.GetContext(), *this)) {
+		input.Add(*entry);
+	}
+}
+
+static std::string QualifiedPgName(const std::string &schema, const std::string &name) {
+	return pgutil::WriteIdentifier(schema) + "." + pgutil::WriteIdentifier(name);
+}
+
+static VirtualCatalogEntry &FindCreatedEntry(Context &context, PgTransaction &transaction, PgSchema &schema,
+                                             const std::string &name) {
+	transaction.ClearCache();
+	auto entry = transaction.GetTable(context, schema, name);
+	if (!entry) {
+		ThrowError(ErrorCode::CATALOG, "Postgres: the entry \"" + name + "\" was created but cannot be read");
+	}
+	return *entry;
+}
+
+VirtualTableEntry &PgSchema::CreateTable(TableCreateInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	auto &context = input.GetContext();
+	auto name = std::string(input.GetName());
+	std::string sql = "CREATE TABLE " + QualifiedPgName(pg_name, name) + "(";
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		if (i > 0) {
+			sql += ", ";
+		}
+		sql += pgutil::WriteIdentifier(std::string(input.GetColumnName(i))) + " ";
+		sql += DuckDBTypeToPostgres(input.GetColumnType(i));
+		if (input.IsColumnNotNull(i)) {
+			sql += " NOT NULL";
+		}
+		auto generated = input.GetColumnGenerated(i);
+		auto default_value = input.GetColumnDefault(i);
+		if (generated) {
+			sql += " GENERATED ALWAYS AS(" + std::string(*generated) + ")";
+		} else if (default_value) {
+			sql += " DEFAULT(" + std::string(*default_value) + ")";
+		}
+	}
+	for (idx_t i = 0; i < input.GetConstraintCount(); i++) {
+		sql += ", " + std::string(input.GetConstraint(i));
+	}
+	sql += ")";
+	transaction.Execute(&context, sql);
+	auto &entry = FindCreatedEntry(context, transaction, *this, name);
+	if (!dynamic_cast<PgTable *>(&entry)) {
+		ThrowError(ErrorCode::CATALOG, "Postgres: the table \"" + name + "\" was created as another kind of entry");
+	}
+	return entry.Cast<VirtualTableEntry>();
+}
+
+VirtualViewEntry &PgSchema::CreateView(ViewCreateInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	auto &context = input.GetContext();
+	auto name = std::string(input.GetName());
+	std::string sql = "CREATE VIEW " + QualifiedPgName(pg_name, name) + " ";
+	if (input.GetColumnAliasCount() > 0) {
+		sql += "(";
+		for (idx_t i = 0; i < input.GetColumnAliasCount(); i++) {
+			sql += (i > 0 ? ", " : "") + pgutil::WriteIdentifier(std::string(input.GetColumnAlias(i)));
+		}
+		sql += ") ";
+	}
+	sql += "AS " + std::string(input.GetQuery());
+	transaction.Execute(&context, sql);
+	auto &entry = FindCreatedEntry(context, transaction, *this, name);
+	if (!dynamic_cast<VirtualViewEntry *>(&entry)) {
+		ThrowError(ErrorCode::CATALOG, "Postgres: the view \"" + name + "\" was created as another kind of entry");
+	}
+	return entry.Cast<VirtualViewEntry>();
+}
+
+void PgSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	auto &pg_table = table.Cast<PgTable>();
+	std::string sql = "DROP TABLE " + QualifiedPgName(pg_name, pg_table.GetInfo().name);
+	if (input.IsCascade()) {
+		sql += " CASCADE";
+	}
+	transaction.Execute(&input.GetContext(), sql);
+	transaction.ClearCache();
+}
+
+void PgSchema::DropView(VirtualViewEntry &view, ViewDropInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	std::string sql = "DROP VIEW " + QualifiedPgName(pg_name, std::string(view.GetName()));
+	if (input.IsCascade()) {
+		sql += " CASCADE";
+	}
+	transaction.Execute(&input.GetContext(), sql);
+	transaction.ClearCache();
+}
+
+static std::string PgColumnName(const PgTable &table, const std::string &name) {
+	for (auto &column : table.GetInfo().columns) {
+		if (pgutil::CIEquals(column.name, name)) {
+			return column.pg_name;
+		}
+	}
+	return name;
+}
+
+void PgSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	auto &pg_table = table.Cast<PgTable>();
+	std::string sql = "ALTER TABLE " + QualifiedPgName(pg_name, pg_table.GetInfo().name);
+	switch (input.GetKind()) {
+	case Alteration::RENAME_TABLE:
+		sql += " RENAME TO " + pgutil::WriteIdentifier(std::string(input.GetNewName()));
+		break;
+	case Alteration::RENAME_COLUMN:
+		sql += " RENAME COLUMN  " + pgutil::WriteIdentifier(PgColumnName(pg_table, std::string(input.GetColumnName())));
+		sql += " TO " + pgutil::WriteIdentifier(std::string(input.GetNewName()));
+		break;
+	case Alteration::ADD_COLUMN: {
+		sql += " ADD COLUMN  " + pgutil::WriteIdentifier(std::string(input.GetNewName())) + " ";
+		// the type as DuckDB writes it, like the original extension (DOUBLE is FLOAT, float8 in Postgres)
+		sql += input.GetColumnType().ToText();
+		auto default_value = input.GetColumnDefault();
+		if (default_value) {
+			sql += " DEFAULT " + std::string(*default_value);
+		}
+		break;
+	}
+	case Alteration::DROP_COLUMN:
+		sql += " DROP COLUMN  " + pgutil::WriteIdentifier(PgColumnName(pg_table, std::string(input.GetColumnName())));
+		break;
+	default:
+		ThrowError(ErrorCode::BINDER, "Unsupported ALTER TABLE type - Postgres tables only support RENAME TABLE, "
+		                              "RENAME COLUMN, ADD COLUMN and DROP COLUMN");
+	}
+	transaction.Execute(&input.GetContext(), sql);
+	transaction.ClearCache();
+}
+
+void PgSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	auto column = input.GetColumnName();
+	auto comment = input.GetComment();
+	std::string entry_name =
+	    dynamic_cast<PgTable *>(&entry) ? entry.Cast<PgTable>().GetInfo().name : std::string(entry.GetName());
+	std::string sql = "COMMENT ON ";
+	if (column) {
+		std::string column_name(*column);
+		if (dynamic_cast<PgTable *>(&entry)) {
+			column_name = PgColumnName(entry.Cast<PgTable>(), column_name);
+		}
+		sql += "COLUMN " + QualifiedPgName(pg_name, entry_name) + "." + pgutil::WriteIdentifier(column_name);
+	} else {
+		sql += dynamic_cast<VirtualViewEntry *>(&entry) ? "VIEW " : "TABLE ";
+		sql += QualifiedPgName(pg_name, entry_name);
+	}
+	sql += " IS " + (comment ? pgutil::WriteLiteral(std::string(*comment)) : std::string("NULL"));
+	transaction.Execute(&input.GetContext(), sql);
+	transaction.ClearCache();
+}
+
+VirtualIndexEntry *PgSchema::FindIndex(IndexFindInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	return transaction.GetIndex(input.GetContext(), *this, std::string(input.GetName()));
+}
+
+void PgSchema::ListIndexes(IndexListInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	auto &context = input.GetContext();
+	for (auto &index : transaction.ListIndexes(context, *this)) {
+		auto entry = transaction.GetIndex(context, *this, index.second);
+		if (entry) {
+			input.Add(*entry);
+		}
+	}
+}
+
+VirtualIndexEntry *PgSchema::CreateIndex(VirtualTableEntry &table, IndexCreateInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	auto &pg_table = table.Cast<PgTable>();
+	std::string sql = "CREATE";
+	if (input.IsUnique()) {
+		sql += " UNIQUE";
+	}
+	sql += " INDEX " + pgutil::QuoteIdentifier(std::string(input.GetName())) + " ON ";
+	sql += pgutil::QuoteIdentifier(pg_name) + "." + pgutil::QuoteIdentifier(pg_table.GetInfo().name) + "(";
+	for (idx_t i = 0; i < input.GetExpressionCount(); i++) {
+		sql += (i > 0 ? ", " : "") + std::string(input.GetExpression(i));
+	}
+	sql += ")";
+	transaction.Execute(&input.GetContext(), sql);
+	transaction.ClearCache();
+	return nullptr;
+}
+
+void PgSchema::DropIndex(VirtualIndexEntry &index, IndexDropInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	std::string sql = "DROP INDEX " + QualifiedPgName(pg_name, std::string(index.GetName()));
+	if (input.IsCascade()) {
+		sql += " CASCADE";
+	}
+	transaction.Execute(&input.GetContext(), sql);
+	transaction.ClearCache();
+}
+
+//===--------------------------------------------------------------------===//
+// Table
+//===--------------------------------------------------------------------===//
+PgTable::PgTable(PgSchema &schema, const VirtualTableInfo &info, PgTableInfo table_info_p)
+    : VirtualTableEntry(schema, info), table_info(std::move(table_info_p)) {
+}
+
+bool PgTable::HasTableOidRowId() const {
+	return table_info.has_children && !table_info.is_view &&
+	       GetSchema().GetDatabase().Cast<PgDatabase>().GetVersion().type_v != PostgresInstanceType::REDSHIFT;
+}
+
+void PgTable::BindScan(ScanBindInput &input) {
+	auto &context = input.GetContext();
+	auto &database = GetSchema().GetDatabase().Cast<PgDatabase>();
+	PgScanBindData bind;
+	bind.database_name = database.GetName();
+	bind.schema_name = table_info.schema;
+	bind.table_name = table_info.name;
+	for (auto &column : table_info.columns) {
+		bind.names.push_back(column.pg_name);
+		bind.display_names.push_back(column.name);
+		bind.types.push_back(column.type);
+		bind.pg_type_names.push_back(column.pg_type_sql);
+	}
+	bind.has_table_oid = HasTableOidRowId();
+	bind.type_config = PgTypeConfig::FromContext(context);
+	bind.query_mode = GetQueryMode(context);
+	bind.use_text_protocol = database.UseTextProtocol(context);
+	// a scan in a transaction that modified the database runs on one thread, see PostgresScanInitGlobal
+	bind.SetTablePages(context, database, table_info.is_view ? 0 : table_info.pages, true);
+	// see https://www.postgresql.org/docs/current/storage-page-layout.html
+	idx_t row_size = 23 + bind.types.size() * 8;
+	idx_t rows_per_page = (8192 - 23) / row_size;
+	if (rows_per_page < 1) {
+		rows_per_page = 1;
+	}
+	input.SetCardinality(bind.pages_approx * rows_per_page, false);
+	input.SetBindData<PgScanBindData>(std::move(bind));
+}
+
+namespace {
+
+//! Whether the binary COPY cannot write the values of a column to its Postgres type
+bool CopyRequiresText(const PgType &type) {
+	if (type.info != PgTypeAnnotation::STANDARD) {
+		return true;
+	}
+	switch (type.id) {
+	case LogicalTypeId::LIST: {
+		auto &child = type.children[0];
+		if (child.id != LogicalTypeId::LIST && child.id != LogicalTypeId::STRUCT) {
+			if (child.oid == 0 || child.id == LogicalTypeId::ENUM) {
+				return true;
+			}
+			if (child.oid != PostgresOidOf(child.id)) {
+				return true;
+			}
+		}
+		return CopyRequiresText(child);
+	}
+	case LogicalTypeId::STRUCT:
+		for (auto &child : type.children) {
+			if (child.id == LogicalTypeId::ENUM || CopyRequiresText(child)) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+PgCopyFormat GetCopyFormat(Context &context, const PgTableInfo &info, const std::vector<idx_t> &columns) {
+	auto mode = GetQueryMode(context);
+	if (mode == PgQueryMode::PLAIN_QUERY_TEXT) {
+		return PgCopyFormat::TEXT;
+	}
+	if (mode == PgQueryMode::AUTO && !BooleanSetting(context, "pg_use_binary_copy", true)) {
+		return PgCopyFormat::TEXT;
+	}
+	for (auto column : columns) {
+		if (CopyRequiresText(info.columns[column].type)) {
+			return PgCopyFormat::TEXT;
+		}
+	}
+	return PgCopyFormat::BINARY;
+}
+
+int32_t ColumnSRID(Factory &factory, const PgColumnInfo &column) {
+	if (column.type.id != LogicalTypeId::GEOMETRY) {
+		return 0;
+	}
+	auto srid = GeometrySRID(column.type.ToLogicalType(factory));
+	return srid > 0 ? srid : -1;
+}
+
+std::string RandomName(const std::string &prefix) {
+	std::random_device device;
+	std::mt19937_64 generator(device());
+	static constexpr const char *HEX = "0123456789abcdef";
+	std::string result = prefix;
+	for (idx_t i = 0; i < 32; i++) {
+		result += HEX[generator() % 16];
+	}
+	return result;
+}
+
+std::vector<WriteColumn> GetWriteColumns(DataChunk &chunk, idx_t count, const std::vector<int32_t> &srids) {
+	std::vector<WriteColumn> columns;
+	for (idx_t c = 0; c < count; c++) {
+		auto vec = chunk.GetVector(c);
+		vec.Flatten();
+		columns.emplace_back(std::move(vec), c < srids.size() ? srids[c] : 0);
+	}
+	return columns;
+}
+
+void VerifyAffectedRows(const PgTableInfo &info, const char *operation, int64_t affected_rows, idx_t row_count) {
+	if (affected_rows < 0 || static_cast<idx_t>(affected_rows) <= row_count) {
+		return;
+	}
+	ThrowError(ErrorCode::TRANSACTION,
+	           std::string(operation) + " of the Postgres table \"" + info.schema + "\".\"" + info.name +
+	               "\": Postgres has changed " + std::to_string(affected_rows) + " rows, while " +
+	               std::to_string(row_count) +
+	               " rows were selected for the statement (a row id has matched more than one row, or a rule of the "
+	               "table has changed other rows). The transaction is aborted, its changes are not committed.");
+}
+
+std::string CtidText(int64_t row_id) {
+	return "(" + std::to_string(row_id >> 16) + "," + std::to_string(row_id & 0xFFFF) + ")";
+}
+
+class PgInsert final : public VirtualTableModification {
+public:
+	PgInsert(PgTable &table, std::vector<idx_t> columns, std::vector<int32_t> srids, PgCopyFormat format)
+	    : table(table), columns(std::move(columns)), srids(std::move(srids)), format(format) {
+	}
+
+	void Sink(SinkInput &input) override {
+		auto &context = input.GetContext();
+		auto &transaction = input.GetTransaction().Cast<PgTransaction>();
+		auto chunk = input.GetChunk();
+		auto count = chunk.GetRowCount();
+		if (count == 0) {
+			return;
+		}
+		auto &info = table.GetInfo();
+		if (columns.empty()) {
+			// every column is filled in by Postgres
+			transaction.Execute(&context, "INSERT INTO " + QualifiedPgName(info.schema, info.name) +
+			                                  " SELECT FROM generate_series(1, " + std::to_string(count) + ")");
+			return;
+		}
+		PGConnection *connection_ptr;
+		auto guard = transaction.LockConnection(&context, connection_ptr);
+		auto &connection = *connection_ptr;
+		auto state = PgCopyState::FromContext(context, format);
+		std::vector<std::string> names;
+		for (auto column : columns) {
+			names.push_back(info.columns[column].pg_name);
+		}
+		auto write_columns = GetWriteColumns(chunk, columns.size(), srids);
+		connection.BeginCopyTo(&context, PgCopyWriter::CopyQuery(info.schema, info.name, names, format));
+		PgCopyWriter writer(state);
+		writer.WriteHeader();
+		writer.WriteRows(context.GetFactory(), write_columns, 0, count);
+		writer.WriteFooter();
+		writer.Flush(&context, connection);
+		connection.FinishCopy(&context);
+	}
+
+private:
+	PgTable &table;
+	std::vector<idx_t> columns;
+	std::vector<int32_t> srids;
+	PgCopyFormat format;
+};
+
+class PgUpdate final : public VirtualTableModification {
+public:
+	PgUpdate(PgTable &table, std::vector<idx_t> columns) : table(table), columns(std::move(columns)) {
+	}
+
+	void Sink(SinkInput &input) override {
+		auto &context = input.GetContext();
+		auto &transaction = input.GetTransaction().Cast<PgTransaction>();
+		auto chunk = input.GetChunk();
+		auto count = chunk.GetRowCount();
+		if (count == 0) {
+			return;
+		}
+		auto &info = table.GetInfo();
+		bool table_oid = table.HasTableOidRowId();
+		if (temp_name.empty()) {
+			temp_name = RandomName("update_data_");
+			std::string sql = "CREATE LOCAL TEMPORARY TABLE " + pgutil::WriteIdentifier(temp_name) + "(";
+			for (auto column : columns) {
+				sql += pgutil::WriteIdentifier(info.columns[column].pg_name) + " " + info.columns[column].pg_type_sql +
+				       ", ";
+			}
+			sql += "__page_id_string VARCHAR";
+			if (table_oid) {
+				sql += ", __table_oid OID";
+			}
+			sql += ") ON COMMIT DROP";
+			transaction.Execute(&context, sql);
+		}
+		auto write_columns = GetWriteColumns(chunk, columns.size(), {});
+		auto row_ids = chunk.GetVector(columns.size());
+		row_ids.Flatten();
+		auto row_view = row_ids.GetView();
+		std::unique_ptr<Vector> oids;
+		VectorView oid_view {};
+		if (table_oid) {
+			oids = std::make_unique<Vector>(chunk.GetVector(columns.size() + 1));
+			oids->Flatten();
+			oid_view = oids->GetView();
+		}
+		auto state = PgCopyState::FromContext(context, PgCopyFormat::TEXT);
+		PgCopyWriter writer(state);
+		auto &factory = context.GetFactory();
+		for (idx_t r = 0; r < count; r++) {
+			for (idx_t c = 0; c < write_columns.size(); c++) {
+				writer.WriteTextValue(factory, write_columns[c], r);
+				writer.buffer += '\t';
+			}
+			writer.buffer += CtidText(row_view.Data<int64_t>()[row_view.SelAt(r)]);
+			if (table_oid) {
+				writer.buffer += "\t" + std::to_string(oid_view.Data<int64_t>()[oid_view.SelAt(r)]);
+			}
+			writer.buffer += "\n";
+		}
+		writer.WriteFooter();
+		PGConnection *connection_ptr;
+		auto guard = transaction.LockConnection(&context, connection_ptr);
+		auto &connection = *connection_ptr;
+		connection.BeginCopyTo(&context, PgCopyWriter::CopyQuery(std::string(), temp_name, {}, PgCopyFormat::TEXT));
+		writer.Flush(&context, connection);
+		connection.FinishCopy(&context);
+		update_count += count;
+	}
+
+	void Finalize(FinalizeInput &input) override {
+		if (temp_name.empty()) {
+			return;
+		}
+		auto &context = input.GetContext();
+		auto &transaction = input.GetTransaction().Cast<PgTransaction>();
+		auto &info = table.GetInfo();
+		std::string sql = "UPDATE " + QualifiedPgName(info.schema, info.name) + " SET ";
+		for (idx_t i = 0; i < columns.size(); i++) {
+			auto &name = info.columns[columns[i]].pg_name;
+			sql += (i > 0 ? ", " : "") + pgutil::WriteIdentifier(name) + " = " + pgutil::WriteIdentifier(temp_name) +
+			       "." + pgutil::WriteIdentifier(name);
+		}
+		sql += " FROM " + pgutil::WriteIdentifier(temp_name) + " WHERE " + pgutil::WriteIdentifier(info.name) +
+		       ".ctid=__page_id_string::TID";
+		if (table.HasTableOidRowId()) {
+			sql += " AND " + pgutil::WriteIdentifier(info.name) + ".tableoid=" + pgutil::WriteIdentifier(temp_name) +
+			       ".__table_oid";
+		}
+		auto result = transaction.Query(&context, sql);
+		VerifyAffectedRows(info, "UPDATE", result->AffectedRows(), update_count);
+	}
+
+private:
+	PgTable &table;
+	std::vector<idx_t> columns;
+	std::string temp_name;
+	idx_t update_count = 0;
+};
+
+class PgDelete final : public VirtualTableModification {
+public:
+	explicit PgDelete(PgTable &table) : table(table) {
+	}
+
+	void Sink(SinkInput &input) override {
+		auto &context = input.GetContext();
+		auto &transaction = input.GetTransaction().Cast<PgTransaction>();
+		auto chunk = input.GetChunk();
+		auto count = chunk.GetRowCount();
+		bool table_oid = table.HasTableOidRowId();
+		auto row_ids = chunk.GetVector(0);
+		row_ids.Flatten();
+		auto row_view = row_ids.GetView();
+		std::unique_ptr<Vector> oids;
+		VectorView oid_view {};
+		if (table_oid) {
+			oids = std::make_unique<Vector>(chunk.GetVector(1));
+			oids->Flatten();
+			oid_view = oids->GetView();
+		}
+		for (idx_t r = 0; r < count; r++) {
+			int64_t oid = table_oid ? oid_view.Data<int64_t>()[oid_view.SelAt(r)] : -1;
+			auto &batch = batches[oid];
+			if (!batch.ctids.empty()) {
+				batch.ctids += ",";
+			}
+			batch.ctids += "'" + CtidText(row_view.Data<int64_t>()[row_view.SelAt(r)]) + "'";
+			batch.count++;
+			if (batch.ctids.size() > 3000) {
+				Flush(context, transaction, oid, batch);
+			}
+		}
+	}
+
+	void Finalize(FinalizeInput &input) override {
+		auto &context = input.GetContext();
+		auto &transaction = input.GetTransaction().Cast<PgTransaction>();
+		for (auto &batch : batches) {
+			Flush(context, transaction, batch.first, batch.second);
+		}
+	}
+
+private:
+	struct Batch {
+		std::string ctids;
+		idx_t count = 0;
+	};
+
+	void Flush(Context &context, PgTransaction &transaction, int64_t oid, Batch &batch) {
+		if (batch.ctids.empty()) {
+			return;
+		}
+		auto &info = table.GetInfo();
+		std::string sql = "DELETE FROM " + QualifiedPgName(info.schema, info.name) + " WHERE ";
+		if (oid >= 0) {
+			sql += "tableoid = '" + std::to_string(oid) + "'::oid AND ";
+		}
+		sql += "ctid IN (" + batch.ctids + ")";
+		auto result = transaction.Query(&context, sql);
+		VerifyAffectedRows(info, "DELETE", result->AffectedRows(), batch.count);
+		batch.ctids.clear();
+		batch.count = 0;
+	}
+
+	PgTable &table;
+	std::map<int64_t, Batch> batches;
+};
+
+} // namespace
+
+std::unique_ptr<VirtualTableModification> PgTable::BeginModification(ModifyBeginInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	if (table_info.is_view) {
+		ThrowError(ErrorCode::BINDER, "Cannot modify the rows of the Postgres view \"" + table_info.name + "\"");
+	}
+	std::vector<idx_t> columns;
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		columns.push_back(input.GetColumnIndex(i));
+	}
+	switch (input.GetKind()) {
+	case Modification::INSERT_ROWS: {
+		if (input.IsReturning()) {
+			ThrowError(ErrorCode::BINDER, "RETURNING clause not yet supported for insertion into Postgres table");
+		}
+		std::vector<int32_t> srids;
+		for (idx_t i = 0; i < columns.size(); i++) {
+			auto &column = table_info.columns[columns[i]];
+			srids.push_back(ColumnSRID(factory, column));
+			input.SetColumnType(i, PostgresWriteType(factory, column.type.ToLogicalType(factory)));
+		}
+		auto format = GetCopyFormat(context, table_info, columns);
+		return std::make_unique<PgInsert>(*this, std::move(columns), std::move(srids), format);
+	}
+	case Modification::UPDATE_ROWS:
+		if (input.IsReturning()) {
+			ThrowError(ErrorCode::BINDER, "RETURNING clause not yet supported for updates of a Postgres table");
+		}
+		return std::make_unique<PgUpdate>(*this, std::move(columns));
+	case Modification::DELETE_ROWS:
+		if (input.IsReturning()) {
+			ThrowError(ErrorCode::BINDER, "RETURNING clause not yet supported for deletion of a Postgres table");
+		}
+		return std::make_unique<PgDelete>(*this);
+	default:
+		ThrowError(ErrorCode::NOT_IMPLEMENTED, "Unsupported modification of a Postgres table");
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// Database
+//===--------------------------------------------------------------------===//
+namespace {
+
+// clang-format off
+const char *const CONNECTION_OPTION_NAMES[] = {
+    "host", "hostaddr", "port", "dbname", "user", "password", "passfile", "require_auth", "channel_binding",
+    "connect_timeout", "client_encoding", "options", "application_name", "fallback_application_name", "keepalives",
+    "keepalives_idle", "keepalives_interval", "keepalives_count", "tcp_user_timeout", "replication", "gssencmode",
+    "sslmode", "requiressl", "sslnegotiation", "sslcompression", "sslcert", "sslkey", "sslkeylogfile", "sslpassword",
+    "sslcertmode", "sslrootcert", "sslcrl", "sslcrldir", "sslsni", "requirepeer", "ssl_min_protocol_version",
+    "ssl_max_protocol_version", "min_protocol_version", "max_protocol_version", "krbsrvname", "gsslib",
+    "gssdelegation", "scram_client_key", "scram_server_key", "service", "target_session_attrs", "load_balance_hosts",
+    "oauth_issuer", "oauth_client_id", "oauth_client_secret", "oauth_scope"};
+// clang-format on
+
+std::vector<std::string> ExtractSchemas(const Value &value) {
+	if (value.IsNull()) {
+		ThrowError(ErrorCode::BINDER, "Value for \"SCHEMA\" option must not be null");
+	}
+	auto type = value.GetLogicalType();
+	std::vector<std::string> result;
+	switch (type.GetTypeId()) {
+	case LogicalTypeId::VARCHAR: {
+		auto name = value.ToText();
+		if (name.empty()) {
+			ThrowError(ErrorCode::BINDER, "Value \"SCHEMA\" option must be not empty");
+		}
+		result.push_back(name);
+		return result;
+	}
+	case LogicalTypeId::LIST: {
+		if (type.GetListChildType().GetTypeId() != LogicalTypeId::VARCHAR) {
+			ThrowError(ErrorCode::BINDER,
+			           "Value for \"SCHEMA\" option must be either \"VARCHAR\" or \"VARCHAR[]\", was: \"" +
+			               type.ToText() + "\"");
+		}
+		for (idx_t i = 0; i < value.GetChildCount(); i++) {
+			auto child = value.GetChild(i);
+			if (child.IsNull()) {
+				ThrowError(ErrorCode::BINDER, "Values for \"SCHEMA\" option must not be null");
+			}
+			auto name = child.ToText();
+			if (name.empty()) {
+				ThrowError(ErrorCode::BINDER, "Values \"SCHEMA\" option must be not empty");
+			}
+			result.push_back(name);
+		}
+		return result;
+	}
+	default:
+		ThrowError(ErrorCode::BINDER, "Value for `SCHEMA` option must be either \"VARCHAR\" or \"VARCHAR[]\", was: \"" +
+		                                  type.ToText() + "\"");
+	}
+}
+
+//! The number of code points of a valid UTF-8 string, or -1
+int64_t Utf8Length(const std::string &text) {
+	int64_t length = 0;
+	for (idx_t i = 0; i < text.size();) {
+		auto c = static_cast<unsigned char>(text[i]);
+		idx_t size = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
+		if (size == 0 || i + size > text.size()) {
+			return -1;
+		}
+		for (idx_t k = 1; k < size; k++) {
+			if ((static_cast<unsigned char>(text[i + k]) >> 6) != 0x2) {
+				return -1;
+			}
+		}
+		i += size;
+		length++;
+	}
+	return length;
+}
+
+void CheckConnectDisplay(const Value &value) {
+	if (value.IsNull()) {
+		ThrowError(ErrorCode::BINDER, "Value for \"CONNECT_DISPLAY\" option must not be null");
+	}
+	auto display = value.ToText();
+	auto width = Utf8Length(display);
+	if (width < 0) {
+		ThrowError(ErrorCode::BINDER, "Value for \"CONNECT_DISPLAY\" option must be valid UTF-8");
+	}
+	for (idx_t i = 0; i < display.size(); i++) {
+		auto c = static_cast<unsigned char>(display[i]);
+		bool is_control = c < 0x20 || c == 0x7f;
+		if (c == 0xc2 && i + 1 < display.size()) {
+			auto next = static_cast<unsigned char>(display[i + 1]);
+			is_control = is_control || (next >= 0x80 && next <= 0x9f);
+		}
+		if (is_control) {
+			ThrowError(ErrorCode::BINDER, "Value for \"CONNECT_DISPLAY\" option must not contain control characters - "
+			                              "the value is rendered directly into the shell prompt");
+		}
+	}
+	if (width > 1024) {
+		ThrowError(ErrorCode::BINDER, "Value for \"CONNECT_DISPLAY\" option must be at most 1024 columns wide, was " +
+		                                  std::to_string(width));
+	}
+}
+
+PgTextProtocolMode ExtractTextProtocolMode(const Value &value) {
+	if (value.IsNull()) {
+		ThrowError(ErrorCode::BINDER, "Value for \"USE_TEXT_PROTOCOL\" option must not be null");
+	}
+	if (value.GetLogicalType().GetTypeId() == LogicalTypeId::BOOLEAN) {
+		return value.Get<bool>() ? PgTextProtocolMode::TEXT : PgTextProtocolMode::BINARY;
+	}
+	auto param = value.ToText();
+	auto lower = pgutil::Lower(param);
+	if (lower == "auto") {
+		return PgTextProtocolMode::AUTO;
+	}
+	if (lower == "true") {
+		return PgTextProtocolMode::TEXT;
+	}
+	if (lower == "false") {
+		return PgTextProtocolMode::BINARY;
+	}
+	ThrowError(ErrorCode::BINDER,
+	           "Invalid value \"" + param + "\" for use_text_protocol, expected TRUE, FALSE or AUTO");
+}
+
+bool ContainsApplicationName(const std::string &conninfo) {
+	char *errmsg = nullptr;
+	auto options = PQconninfoParse(conninfo.c_str(), &errmsg);
+	if (!options) {
+		std::string error;
+		if (errmsg) {
+			error = errmsg;
+			PQfreemem(errmsg);
+		}
+		ThrowError(ErrorCode::INVALID_INPUT, "Failed to parse connection string: \"" + error + "\"");
+	}
+	bool found = false;
+	for (auto option = options; option->keyword; option++) {
+		if ((strcmp(option->keyword, "application_name") == 0 ||
+		     strcmp(option->keyword, "fallback_application_name") == 0) &&
+		    option->val && strlen(option->val) > 0) {
+			found = true;
+			break;
+		}
+	}
+	PQconninfoFree(options);
+	if (errmsg) {
+		PQfreemem(errmsg);
+	}
+	return found;
+}
+
+bool IsURI(const std::string &text) {
+	return pgutil::StartsWith(text, "postgresql://") || pgutil::StartsWith(text, "postgres://");
+}
+
+void AppendDefaultApplicationName(std::string &text, bool uri) {
+	if (!uri) {
+		if (text.empty() || text.back() != ' ') {
+			text.push_back(' ');
+		}
+	} else {
+		// libpq allows '?' in the user info, so the query starts at the first '?' after it
+		auto scheme_end = text.find("://");
+		auto start = scheme_end == std::string::npos ? 0 : scheme_end + 3;
+		auto user_info_end = text.find_first_of("@/", start);
+		if (user_info_end != std::string::npos && text[user_info_end] == '@') {
+			start = user_info_end + 1;
+		}
+		auto query_start = text.find('?', start);
+		if (query_start == std::string::npos) {
+			text.push_back('?');
+		} else if (query_start + 1 < text.size() && text.back() != '&') {
+			text.push_back('&');
+		}
+	}
+	text += "fallback_application_name=DuckDB";
+}
+
+std::string CreateConnectionString(const std::optional<Secret> &secret, const std::string &attach_path) {
+	std::string connection_string = attach_path;
+	bool user_specified_app_name = ContainsApplicationName(connection_string);
+	bool secret_has_app_name = false;
+	std::string secret_connection_info;
+	if (secret) {
+		auto uri = secret->GetValue("uri");
+		if (uri && !uri->IsNull()) {
+			for (auto name : CONNECTION_OPTION_NAMES) {
+				auto option = secret->GetValue(name);
+				if (option && !option->IsNull()) {
+					ThrowError(ErrorCode::BINDER, std::string("Options with name \"") + name +
+					                                  "\" cannot be specified when 'URI' option is specified");
+				}
+			}
+			if (!attach_path.empty()) {
+				ThrowError(ErrorCode::BINDER,
+				           "ATTACH path must be empty when 'URI' option is specified, was: \"" + attach_path + "\"");
+			}
+			auto result = uri->ToText();
+			if (!ContainsApplicationName(result)) {
+				AppendDefaultApplicationName(result, true);
+			}
+			return result;
+		}
+		for (auto name : {"application_name", "fallback_application_name"}) {
+			auto option = secret->GetValue(name);
+			secret_has_app_name = secret_has_app_name || (option && !option->IsNull());
+		}
+		for (auto name : CONNECTION_OPTION_NAMES) {
+			auto option = secret->GetValue(name);
+			if (option && !option->IsNull()) {
+				secret_connection_info +=
+				    std::string(name) + "=" + pgutil::EscapeConnectionValue(option->ToText()) + " ";
+			}
+		}
+	}
+	if (!(user_specified_app_name || secret_has_app_name)) {
+		if (IsURI(connection_string)) {
+			// libpq cannot read key/value pairs in front of a URI, so the name goes into the URI
+			AppendDefaultApplicationName(connection_string, true);
+		} else {
+			AppendDefaultApplicationName(secret_connection_info, false);
+			secret_connection_info.push_back(' ');
+		}
+	}
+	return secret_connection_info + connection_string;
+}
+
+} // namespace
+
+PgDatabase::PgDatabase(VirtualCatalog::AttachInput &input)
+    : VirtualDatabase(input), name(input.GetName()), attach_path(input.GetPath()), read_only(input.IsReadOnly()),
+      scan_function(*this, CreatePostgresScanFunction(input.GetContext().GetFactory())) {
+	auto &context = input.GetContext();
+	if (!BooleanSetting(context, "enable_external_access", true)) {
+		ThrowError(ErrorCode::PERMISSION, "Attaching Postgres databases is disabled through configuration");
+	}
+	static constexpr const char *KNOWN_OPTIONS[] = {
+	    "secret", "schema", "isolation_level", "use_text_protocol", "secret_storage_table", "connect_display"};
+	for (auto option : input.GetOptionNames()) {
+		bool known = false;
+		for (auto known_option : KNOWN_OPTIONS) {
+			known = known || pgutil::CIEquals(std::string(option), known_option);
+		}
+		if (!known) {
+			ThrowError(ErrorCode::BINDER, "Unrecognized option for Postgres attach: " + std::string(option));
+		}
+	}
+	std::string secret_name;
+	auto secret_option = input.GetOption("secret");
+	if (secret_option) {
+		secret_name = secret_option->ToText();
+	}
+	auto schema_option = input.GetOption("schema");
+	if (schema_option) {
+		schema_filter = ExtractSchemas(*schema_option);
+	}
+	auto isolation_option = input.GetOption("isolation_level");
+	if (isolation_option) {
+		auto param = isolation_option->ToText();
+		auto lower = pgutil::Lower(param);
+		if (lower == "read committed") {
+			isolation_level = PgIsolationLevel::READ_COMMITTED;
+		} else if (lower == "repeatable read") {
+			isolation_level = PgIsolationLevel::REPEATABLE_READ;
+		} else if (lower == "serializable") {
+			isolation_level = PgIsolationLevel::SERIALIZABLE;
+		} else {
+			ThrowError(ErrorCode::BINDER, "Invalid value \"" + param +
+			                                  "\" for isolation_level, expected READ COMMITTED, REPEATABLE READ or "
+			                                  "SERIALIZABLE");
+		}
+	}
+	auto text_option = input.GetOption("use_text_protocol");
+	if (text_option) {
+		text_protocol_mode = ExtractTextProtocolMode(*text_option);
+	}
+	auto secret_storage_option = input.GetOption("secret_storage_table");
+	if (secret_storage_option) {
+		ThrowError(ErrorCode::NOT_IMPLEMENTED,
+		           "The \"SECRET_STORAGE_TABLE\" option is not supported by this build of the Postgres extension");
+	}
+	auto display_option = input.GetOption("connect_display");
+	if (display_option) {
+		CheckConnectDisplay(*display_option);
+	}
+
+	// without a secret, the unnamed postgres secret supplies the settings if it exists
+	std::optional<Secret> secret;
+	if (secret_name.empty()) {
+		secret = context.GetSecretByName("__default_postgres");
+	} else {
+		secret = context.GetSecretByName(secret_name);
+		if (!secret) {
+			ThrowError(ErrorCode::BINDER, "Secret with name \"" + secret_name + "\" not found");
+		}
+	}
+	if (secret && secret->GetType() != "postgres") {
+		secret.reset();
+	}
+	connection_string = CreateConnectionString(secret, attach_path);
+	default_schema = schema_filter.empty() ? "public" : schema_filter[0];
+	input.SetDefaultSchema(default_schema);
+
+	remote_pushdown = BooleanSetting(context, "pg_enable_remote_pushdown", true);
+	pool = std::make_shared<PgConnectionPool>(PgConnectionPool::CreateConfig(context), connection_string, attach_path);
+	{
+		auto connection = pool->Acquire();
+		version = connection->GetPostgresVersion(&context);
+	}
+	parallel_scans_supported = BooleanSetting(context, "pg_use_ctid_scan", true) && !UseTextProtocol(context) &&
+	                           GetQueryMode(context) != PgQueryMode::PLAIN_QUERY_BINARY && version.major_v >= 14;
+	if (version.type_v != PostgresInstanceType::REDSHIFT) {
+		// Redshift speaks a different SQL dialect
+		input.EnableQueryPushdown();
+	}
+	input.EnableConnect();
+	RegisterDatabase(this);
+}
+
+PgDatabase::~PgDatabase() {
+	UnregisterDatabase(this);
+	pool->Shutdown();
+}
+
+std::unique_ptr<PGConnection> PgDatabase::Connect() {
+	return PGConnection::Open(connection_string, attach_path);
+}
+
+std::string PgDatabase::BeginTransactionQuery() const {
+	std::string query = "BEGIN TRANSACTION ISOLATION LEVEL ";
+	switch (isolation_level) {
+	case PgIsolationLevel::READ_COMMITTED:
+		query += "READ COMMITTED";
+		break;
+	case PgIsolationLevel::SERIALIZABLE:
+		query += "SERIALIZABLE";
+		break;
+	default:
+		query += "REPEATABLE READ";
+		break;
+	}
+	if (read_only) {
+		query += " READ ONLY";
+	}
+	return query;
+}
+
+bool PgDatabase::UseTextProtocol(Context &context) const {
+	switch (GetQueryMode(context)) {
+	case PgQueryMode::COPY_BINARY:
+	case PgQueryMode::PLAIN_QUERY_BINARY:
+		return false;
+	case PgQueryMode::PLAIN_QUERY_TEXT:
+		return true;
+	default:
+		switch (text_protocol_mode) {
+		case PgTextProtocolMode::TEXT:
+			return true;
+		case PgTextProtocolMode::BINARY:
+			return false;
+		default:
+			// Redshift does not support the binary COPY protocol
+			return BooleanSetting(context, "pg_use_text_protocol", false) ||
+			       version.type_v == PostgresInstanceType::REDSHIFT;
+		}
+	}
+}
+
+std::unique_ptr<VirtualCatalogTransaction> PgDatabase::BeginTransaction(BeginTransactionInput &input) {
+	return std::make_unique<PgTransaction>(*this, read_only || input.IsReadOnly());
+}
+
+VirtualSchemaEntry *PgDatabase::FindSchema(SchemaFindInput &input) {
+	auto &transaction = input.GetTransaction().Cast<PgTransaction>();
+	auto &context = input.GetContext();
+	auto schema_name = std::string(input.GetName());
+	if (schema_name == "pg_temp") {
+		schema_name = transaction.GetTemporarySchema(context);
+	}
+	auto schema = transaction.GetSchema(context, schema_name);
+	if (!schema && schema_name == "main") {
+		// DuckDB's default schema name: the default schema of the Postgres database, unless Postgres has a "main"
+		schema = transaction.GetSchema(context, default_schema);
+	}
+	return schema;
+}
+
+void PgDatabase::ListSchemas(SchemaListInput &input) {
+	auto &transaction = input.GetTransaction().Cast<PgTransaction>();
+	auto &context = input.GetContext();
+	auto names = transaction.GetSchemaNames(context);
+	for (auto &schema_name : names) {
+		auto schema = transaction.GetSchema(context, schema_name);
+		if (schema) {
+			input.Add(*schema);
+		}
+	}
+}
+
+VirtualSchemaEntry &PgDatabase::CreateSchema(SchemaCreateInput &input) {
+	auto &transaction = input.GetTransaction().Cast<PgTransaction>();
+	auto &context = input.GetContext();
+	auto schema_name = std::string(input.GetName());
+	transaction.Execute(&context, "CREATE SCHEMA " + pgutil::WriteIdentifier(schema_name));
+	transaction.ClearCache();
+	auto schema = transaction.GetSchema(context, schema_name);
+	if (!schema) {
+		ThrowError(ErrorCode::CATALOG, "Postgres: the schema \"" + schema_name + "\" was created but cannot be read");
+	}
+	return *schema;
+}
+
+void PgDatabase::DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) {
+	auto &transaction = input.GetTransaction().Cast<PgTransaction>();
+	std::string sql = "DROP SCHEMA " + pgutil::WriteIdentifier(schema.Cast<PgSchema>().GetPgName());
+	if (input.IsCascade()) {
+		sql += " CASCADE";
+	}
+	transaction.Execute(&input.GetContext(), sql);
+	transaction.ClearCache();
+}
+
+void PgDatabase::OnDetach(Context &) {
+	pool->Shutdown();
+}
+
+uint64_t PgDatabase::GetDatabaseSize(DatabaseSizeInput &input) {
+	auto &transaction = input.GetTransaction().Cast<PgTransaction>();
+	auto result = transaction.Query(&input.GetContext(), "SELECT pg_database_size(current_database())");
+	return static_cast<uint64_t>(result->GetInt64(0, 0));
+}
+
+namespace {
+
+//! The connections the CONNECT sessions of a DuckDB connection run on, pinned in the pools of the databases
+struct PgConnectState final : public ContextState {
+	struct Session {
+		std::weak_ptr<PgConnectionPool> pool;
+		uint64_t connection_id;
+	};
+	std::mutex lock;
+	std::map<std::string, Session> sessions;
+
+	//! A session ends with DISCONNECT, a CONNECT to another database or the DETACH of its database: its connection
+	//! goes back to the pool, which resets it (temporary tables, settings, an open transaction)
+	void OnQueryEnd(Context &context, std::optional<std::string_view>) override {
+		std::vector<PgPooledConnection> ended;
+		try {
+			std::lock_guard<std::mutex> guard(lock);
+			if (sessions.empty()) {
+				return;
+			}
+			auto connected = VirtualCatalog::FindConnectedDatabase(context, POSTGRES_CATALOG_TYPE);
+			auto database = connected ? &connected->Cast<PgDatabase>() : nullptr;
+			for (auto entry = sessions.begin(); entry != sessions.end();) {
+				auto pool = entry->second.pool.lock();
+				if (pool && database && database->GetName() == entry->first && database->GetPoolPtr() == pool) {
+					++entry;
+					continue;
+				}
+				if (pool) {
+					try {
+						ended.push_back(pool->UnpinConnection(entry->second.connection_id));
+					} catch (...) {
+						// the connection was closed already
+					}
+				}
+				entry = sessions.erase(entry);
+			}
+		} catch (...) {
+			// checked again when the next query ends
+		}
+	}
+
+	~PgConnectState() override {
+		for (auto &session : sessions) {
+			auto pool = session.second.pool.lock();
+			if (!pool) {
+				continue;
+			}
+			try {
+				pool->UnpinConnection(session.second.connection_id);
+			} catch (...) {
+				// the connection was closed already
+			}
+		}
+	}
+};
+
+constexpr const char *CONNECT_STATE_KEY = "postgres_connect_session";
+
+} // namespace
+
+uint64_t PgDatabase::GetConnectSessionConnection(Context &context) {
+	auto &state = context.GetOrCreateState<PgConnectState>(
+	    CONNECT_STATE_KEY, [](Context &) { return std::unique_ptr<PgConnectState>(new PgConnectState()); });
+	std::lock_guard<std::mutex> guard(state.lock);
+	auto entry = state.sessions.find(name);
+	if (entry != state.sessions.end() && entry->second.pool.lock() == pool) {
+		return entry->second.connection_id;
+	}
+	// like postgres_pin_connection, the session does not wait for a free slot in the pool
+	auto connection = pool->ForceAcquire();
+	try {
+		if (read_only && version.type_v != PostgresInstanceType::REDSHIFT) {
+			// the statements of the session used to run in read-only transactions: keep the transactions of the
+			// session read-only (DISCARD ALL resets this when the connection is returned to the pool)
+			connection->Execute(&context, "SET default_transaction_read_only = on");
+		}
+	} catch (...) {
+		connection.Invalidate();
+		throw;
+	}
+	auto id = pool->PinConnection(std::move(connection));
+	state.sessions[name] = PgConnectState::Session {pool, id};
+	return id;
+}
+
+void PgDatabase::PushdownQuery(QueryPushdownInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto kind = input.GetKind();
+	if (kind == QueryPushdownInput::Kind::CONNECT) {
+		// the statements issued while CONNECT-ed run on the connection of the CONNECT session as written, outside of
+		// the transaction DuckDB runs them in: the client controls the transactions of the session
+		auto connection_id = GetConnectSessionConnection(context);
+		input.SetFunctionName("postgres_query");
+		input.AddArgument(Value::Create(factory, varchar_t(name)));
+		input.AddArgument(Value::Create(factory, varchar_t(std::string(input.GetSQL()))));
+		input.AddNamedArgument("suppress_dml_output", Value::Create(factory, true));
+		input.AddNamedArgument("connection", Value::Create(factory, static_cast<uint64_t>(connection_id)));
+		return;
+	}
+	if (kind != QueryPushdownInput::Kind::QUERY || !remote_pushdown) {
+		return;
+	}
+	PushdownRemoteQuery(input);
+}
+
+PgDatabase *PgDatabase::Find(Context &context, const std::string &database_name) {
+	auto database = VirtualCatalog::FindDatabase(context, POSTGRES_CATALOG_TYPE, database_name);
+	return database ? &database->Cast<PgDatabase>() : nullptr;
+}
+
+PgTransaction &PgDatabase::GetTransaction(Context &context, const std::string &database_name, bool modifies) {
+	auto database = Find(context, database_name);
+	if (!database) {
+		ThrowError(ErrorCode::BINDER, "Failed to find attached Postgres database \"" + database_name + "\"");
+	}
+	return database->VirtualDatabase::GetTransaction(context, modifies).Cast<PgTransaction>();
+}
+
+static void PostgresScanToString(TableFunction::ToStringInput &input) {
+	auto &bind = input.GetBindData<PgScanBindData>();
+	if (!bind.table_name.empty()) {
+		input.Set("Table", bind.table_name);
+	}
+	std::string filters;
+	for (auto &filter : bind.display_filters) {
+		filters += (filters.empty() ? "" : "\n") + filter;
+	}
+	if (!filters.empty()) {
+		input.Set("Filters", filters);
+	}
+}
+
+TableFunction CreatePostgresScanFunction(Factory &factory) {
+	auto function = TableFunction::Create(factory);
+	function.SetName("postgres_scan")
+	    .SetProjectionPushdown(true)
+	    .SetInitGlobalCallback(PostgresScanInitGlobal)
+	    .SetInitLocalCallback(PostgresScanInitLocal)
+	    .SetExecCallback(PostgresScanExec)
+	    .SetProgressCallback(PostgresScanProgress)
+	    .SetFilterPushdownCallback(PostgresScanFilterPushdown)
+	    .SetPartitionDataCallback(PostgresScanPartitionData)
+	    .SetToStringCallback(PostgresScanToString);
+	return function;
+}
+
+} // namespace postgres_scanner

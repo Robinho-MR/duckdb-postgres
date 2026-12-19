@@ -1,55 +1,70 @@
-cmake_minimum_required(VERSION 2.8.12...3.29)
-set(TARGET_NAME postgres_scanner)
-project(${TARGET_NAME})
+cmake_minimum_required(VERSION 3.5...3.29)
 
-add_definitions(-DFRONTEND=1 -D_GNU_SOURCE=1 -DUSE_OPENSSL=1
-                -DHAVE_BIO_GET_DATA=1 -DHAVE_BIO_METH_NEW=1)
+project(PostgresScannerExtension)
 
-find_package(OpenSSL REQUIRED)
+# The postgres_scanner extension is written against DuckDB's stable C++ API
+# only (tools/cpp/duckdb_cpp.hpp): it includes nothing of the engine. It is
+# built twice from the same sources: postgres_scanner_extension, a static
+# archive linked into the DuckDB binaries, and
+# postgres_scanner_loadable_extension (postgres_scanner.duckdb_extension),
+# which routes every engine call through the extension vtable.
+
+set_extension_version_sources(postgres_scanner)
+
 find_package(PostgreSQL REQUIRED)
 
-if(NOT MSVC)
-  add_compile_options(-Wno-pedantic -Wno-sign-compare -Wno-unused-variable)
-endif()
-
-include_directories(include database-connector/src/include
-                    ${OPENSSL_INCLUDE_DIR} ${PostgreSQL_INCLUDE_DIRS})
+set(POSTGRES_SCANNER_INCLUDE_DIRS
+    ${CMAKE_CURRENT_LIST_DIR}/src/v2/include ${DUCKDB_MODULE_BASE_DIR}/tools/cpp
+    ${CMAKE_CURRENT_LIST_DIR}/database-connector/src/include
+    ${PostgreSQL_INCLUDE_DIRS})
 
 if(WIN32)
-  include_directories(vcpkg_ports/libpq/include/port/win32
-                      vcpkg_ports/libpq/include/port/win32_msvc)
+  list(APPEND POSTGRES_SCANNER_INCLUDE_DIRS
+       ${CMAKE_CURRENT_LIST_DIR}/vcpkg_ports/libpq/include/port/win32
+       ${CMAKE_CURRENT_LIST_DIR}/vcpkg_ports/libpq/include/port/win32_msvc)
 endif()
 
-add_subdirectory(src)
+set(POSTGRES_SCANNER_EXTENSION_FILES
+    src/v2/pg_binary.cpp
+    src/v2/pg_catalog.cpp
+    src/v2/pg_common.cpp
+    src/v2/pg_connection.cpp
+    src/v2/pg_extension.cpp
+    src/v2/pg_functions.cpp
+    src/v2/pg_pushdown.cpp
+    src/v2/pg_reader.cpp
+    src/v2/pg_scan.cpp
+    src/v2/pg_types.cpp
+    src/v2/pg_writer.cpp)
 
-set(PARAMETERS "-no-warnings")
-set(EXTENSION_NAME ${TARGET_NAME}_extension)
-set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
+build_static_extension_capi_unstable(postgres_scanner ""
+                                     ${POSTGRES_SCANNER_EXTENSION_FILES})
+target_include_directories(postgres_scanner_extension
+                           PRIVATE ${POSTGRES_SCANNER_INCLUDE_DIRS})
+target_link_libraries(postgres_scanner_extension duckdb_cpp_api
+                      PostgreSQL::PostgreSQL)
 
-build_static_extension(${TARGET_NAME} ${ALL_OBJECT_FILES})
-build_loadable_extension(${TARGET_NAME} ${PARAMETERS} ${ALL_OBJECT_FILES})
-
-# Fix for ELF symbol conflict when loaded inside PostgreSQL backend Use
-# -Bsymbolic to force the extension to prefer its own symbols over global ones
-# This fixes the pg_link_canary_is_frontend() check failure where calls from
-# within this extension resolve to the backend's version (returns false) instead
-# of ours (returns true)
+build_loadable_extension_capi_unstable(postgres_scanner ""
+                                       ${POSTGRES_SCANNER_EXTENSION_FILES})
+target_link_libraries(postgres_scanner_loadable_extension
+                      duckdb_cpp_api_loadable PostgreSQL::PostgreSQL)
+target_compile_definitions(postgres_scanner_loadable_extension
+                           PRIVATE DUCKDB_CPP_API_LOADABLE)
+target_include_directories(postgres_scanner_loadable_extension
+                           PRIVATE ${POSTGRES_SCANNER_INCLUDE_DIRS})
+# Keeps calls of the extension to libpq inside it when it is loaded into a
+# process that has its own libpq (e.g. a Postgres backend)
 if(NOT WIN32 AND NOT APPLE)
-  target_link_options(${LOADABLE_EXTENSION_NAME} PRIVATE "-Wl,-Bsymbolic")
+  target_link_options(postgres_scanner_loadable_extension PRIVATE
+                      "-Wl,-Bsymbolic")
 endif()
-
-target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto
-                      PostgreSQL::PostgreSQL ${CURL_LIBRARIES})
-set_property(TARGET ${EXTENSION_NAME} PROPERTY C_STANDARD 99)
-set_property(TARGET ${LOADABLE_EXTENSION_NAME} PROPERTY C_STANDARD 99)
-
 if(WIN32)
-  target_link_libraries(${LOADABLE_EXTENSION_NAME} wsock32 ws2_32 wldap32
-                        secur32 crypt32)
+  target_link_libraries(postgres_scanner_loadable_extension wsock32 ws2_32
+                        wldap32 secur32 crypt32)
 endif()
 
 install(
-  TARGETS ${EXTENSION_NAME}
+  TARGETS postgres_scanner_extension
   EXPORT "${DUCKDB_EXPORT_SET}"
   LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
   ARCHIVE DESTINATION "${INSTALL_LIB_DIR}")
