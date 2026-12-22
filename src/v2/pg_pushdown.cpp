@@ -1068,6 +1068,34 @@ private:
 		if (scopes.empty()) {
 			return std::string();
 		}
+		auto column_names = [](const Relation &relation, std::vector<std::string> &names) {
+			if (!relation.known || (relation.columns.empty() && !relation.info)) {
+				return false;
+			}
+			if (!relation.columns.empty()) {
+				for (auto &column : relation.columns) {
+					names.push_back(column.first);
+				}
+				return true;
+			}
+			for (auto &column : relation.info->columns) {
+				if (column.name != column.pg_name) {
+					return false;
+				}
+				names.push_back(column.pg_name);
+			}
+			return true;
+		};
+		// a name no other relation of the scope has is written unqualified, as Postgres reports it in its errors
+		std::map<std::string, idx_t> name_counts;
+		bool all_known = true;
+		for (auto &relation : scopes.back().relations) {
+			std::vector<std::string> names;
+			all_known = column_names(relation, names) && all_known;
+			for (auto &name : names) {
+				name_counts[pgutil::Lower(name)]++;
+			}
+		}
 		std::string result;
 		bool found = false;
 		bool has_table = false;
@@ -1077,27 +1105,14 @@ private:
 			}
 			found = true;
 			has_table = has_table || relation.info;
-			if (!relation.known || relation.binding.empty()) {
-				return std::string();
-			}
 			std::vector<std::string> names;
-			if (!relation.columns.empty() || !relation.info) {
-				for (auto &column : relation.columns) {
-					names.push_back(column.first);
-				}
-			} else {
-				for (auto &column : relation.info->columns) {
-					if (column.name != column.pg_name) {
-						return std::string();
-					}
-					names.push_back(column.pg_name);
-				}
-			}
-			if (names.empty()) {
+			if (relation.binding.empty() || !column_names(relation, names) || names.empty()) {
 				return std::string();
 			}
 			for (auto &name : names) {
-				result += (result.empty() ? "" : ", ") + pgutil::WriteIdentifier(relation.binding) + "." +
+				bool unique = all_known && name_counts[pgutil::Lower(name)] == 1;
+				result += (result.empty() ? "" : ", ") +
+				          (unique ? std::string() : pgutil::WriteIdentifier(relation.binding) + ".") +
 				          pgutil::WriteIdentifier(name);
 			}
 		}
@@ -2633,10 +2648,38 @@ private:
 		                                                         {"to_seconds", "seconds"},
 		                                                         {"to_milliseconds", "milliseconds"},
 		                                                         {"to_microseconds", "microseconds"}};
-		auto unit = UNITS.find(FunctionName(expr));
+		// a folded interval constant is written as system.main.add(add(to_months(m), to_days(d)), to_microseconds(u))
 		auto qualified = expr.Get("qualified_name");
-		if (unit == UNITS.end() || !expr.GetString("schema").empty() ||
-		    (qualified && qualified->GetItems("path").size() > 1)) {
+		bool system_function = false;
+		if (qualified) {
+			auto &path = qualified->GetItems("path");
+			system_function = path.size() == 3 && pgutil::Lower(path[0].text) == "system" &&
+			                  pgutil::Lower(path[1].text) == "main";
+		}
+		bool qualified_function =
+		    !expr.GetString("schema").empty() || (qualified && qualified->GetItems("path").size() > 1);
+		if (qualified_function && !system_function) {
+			return false;
+		}
+		if (FunctionName(expr) == "add") {
+			auto &arguments = expr.GetItems("arguments");
+			if (!system_function || arguments.size() != 2) {
+				return false;
+			}
+			Constant left;
+			Constant right;
+			auto left_expr = arguments[0].Get("expression");
+			auto right_expr = arguments[1].Get("expression");
+			if (!left_expr || !right_expr || !TryGetIntervalConstant(*left_expr, left) ||
+			    !TryGetIntervalConstant(*right_expr, right)) {
+				return false;
+			}
+			result.type = PType(LogicalTypeId::INTERVAL);
+			result.text = left.text + " " + right.text;
+			return true;
+		}
+		auto unit = UNITS.find(FunctionName(expr));
+		if (unit == UNITS.end()) {
 			return false;
 		}
 		auto child_of = [](const JSONValue &node, const std::string &class_name) -> const JSONValue * {

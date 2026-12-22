@@ -380,10 +380,17 @@ public:
 	const std::shared_ptr<PgTableSet> &GetTables() {
 		return tables;
 	}
+	//! The indexes created through the database as (table, index), the only ones known without pg_indexes
+	std::vector<std::pair<std::string, std::string>> GetCreatedIndexes();
+
+private:
+	void ForgetCreatedIndexes(const std::string &table, const std::string &index);
 
 private:
 	std::string pg_name;
 	std::shared_ptr<PgTableSet> tables;
+	std::mutex created_index_lock;
+	std::vector<std::pair<std::string, std::string>> created_indexes;
 };
 
 class PgTable final : public VirtualTableEntry {

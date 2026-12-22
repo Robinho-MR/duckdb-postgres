@@ -1721,6 +1721,9 @@ std::vector<std::pair<std::string, std::string>> PgTransaction::ListIndexes(Cont
 		for (idx_t row = 0; row < rows->Count(); row++) {
 			result.emplace_back(rows->GetString(row, 0), rows->GetString(row, 1));
 		}
+	} else {
+		// as the original: information_schema has no indexes, the catalog knows those created through it
+		result = schema.GetCreatedIndexes();
 	}
 	indexes[schema.GetPgName()] = result;
 	return result;
@@ -1865,6 +1868,7 @@ void PgSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
 	}
 	transaction.Execute(&input.GetContext(), sql);
 	tables->DropEntry(input.GetContext(), transaction, pg_table.GetInfo().name);
+	ForgetCreatedIndexes(pg_table.GetInfo().name, std::string());
 	if (input.IsCascade() || pg_table.GetInfo().has_children) {
 		// the views that depend on the table, the partitions and inheritance children are dropped with it
 		tables->ClearEntries();
@@ -1987,7 +1991,25 @@ VirtualIndexEntry *PgSchema::CreateIndex(VirtualTableEntry &table, IndexCreateIn
 	transaction.Execute(&input.GetContext(), sql);
 	transaction.SetWritten();
 	transaction.ClearIndexCache();
+	{
+		std::lock_guard<std::mutex> guard(created_index_lock);
+		created_indexes.emplace_back(pg_table.GetInfo().name, std::string(input.GetName()));
+	}
 	return nullptr;
+}
+
+std::vector<std::pair<std::string, std::string>> PgSchema::GetCreatedIndexes() {
+	std::lock_guard<std::mutex> guard(created_index_lock);
+	return created_indexes;
+}
+
+void PgSchema::ForgetCreatedIndexes(const std::string &table, const std::string &index) {
+	std::lock_guard<std::mutex> guard(created_index_lock);
+	auto forgotten = [&](const std::pair<std::string, std::string> &entry) {
+		return (!table.empty() && entry.first == table) || (!index.empty() && entry.second == index);
+	};
+	auto end = std::remove_if(created_indexes.begin(), created_indexes.end(), forgotten);
+	created_indexes.erase(end, created_indexes.end());
 }
 
 void PgSchema::DropIndex(VirtualIndexEntry &index, IndexDropInput &input) {
@@ -1999,6 +2021,7 @@ void PgSchema::DropIndex(VirtualIndexEntry &index, IndexDropInput &input) {
 	transaction.Execute(&input.GetContext(), sql);
 	transaction.SetWritten();
 	transaction.ClearIndexCache();
+	ForgetCreatedIndexes(std::string(), std::string(index.GetName()));
 }
 
 //===--------------------------------------------------------------------===//
