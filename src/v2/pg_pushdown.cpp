@@ -457,6 +457,44 @@ bool HasIdenticalTextFormat(const PType &type, bool explicit_cast = false) {
 	}
 }
 
+//! The type of date / time arithmetic that Postgres computes like DuckDB, an unknown type for anything else
+PType DateArithmeticType(const std::string &name, const PType &left, const PType &right) {
+	if (name != "+" && name != "-") {
+		return PType();
+	}
+	auto is_point = [](const PType &type) {
+		return type.id == LogicalTypeId::DATE || type.id == LogicalTypeId::TIMESTAMP ||
+		       type.id == LogicalTypeId::TIMESTAMP_TZ;
+	};
+	// Postgres only has date + integer, not date + bigint
+	auto is_day_count = [](const PType &type) {
+		return type.id == LogicalTypeId::TINYINT || type.id == LogicalTypeId::SMALLINT ||
+		       type.id == LogicalTypeId::INTEGER;
+	};
+	auto shifted = [](const PType &type) {
+		return type.id == LogicalTypeId::DATE ? PType(LogicalTypeId::TIMESTAMP) : type;
+	};
+	if (is_point(left) && right.id == LogicalTypeId::INTERVAL) {
+		return shifted(left);
+	}
+	if (name == "+" && left.id == LogicalTypeId::INTERVAL && is_point(right)) {
+		return shifted(right);
+	}
+	if (left.id == LogicalTypeId::INTERVAL && right.id == LogicalTypeId::INTERVAL) {
+		return left;
+	}
+	if (left.id == LogicalTypeId::DATE && is_day_count(right)) {
+		return left;
+	}
+	if (name == "+" && is_day_count(left) && right.id == LogicalTypeId::DATE) {
+		return right;
+	}
+	if (name == "-" && left.id == LogicalTypeId::DATE && right.id == LogicalTypeId::DATE) {
+		return PType(LogicalTypeId::BIGINT);
+	}
+	return PType();
+}
+
 bool SupportsArrayElement(const PType &type) {
 	switch (type.id) {
 	case LogicalTypeId::BOOLEAN:
@@ -608,6 +646,8 @@ public:
 	}
 
 	bool requires_time_zone = false;
+	//! Whether the query formats dates / times as text, which requires the ISO DateStyle
+	bool requires_iso_date_style = false;
 
 	std::string WriteQuery(const JSONValue &node) {
 		CollectResultNodes(node);
@@ -1023,6 +1063,48 @@ private:
 		return result;
 	}
 
+	//! The columns of the relations a star expands to, by name - empty when they are not all known
+	std::string WriteExpandedStar(const std::string &relation_name) {
+		if (scopes.empty()) {
+			return std::string();
+		}
+		std::string result;
+		bool found = false;
+		bool has_table = false;
+		for (auto &relation : scopes.back().relations) {
+			if (!relation_name.empty() && !CIEquals(relation.binding, relation_name)) {
+				continue;
+			}
+			found = true;
+			has_table = has_table || relation.info;
+			if (!relation.known || relation.binding.empty()) {
+				return std::string();
+			}
+			std::vector<std::string> names;
+			if (!relation.columns.empty() || !relation.info) {
+				for (auto &column : relation.columns) {
+					names.push_back(column.first);
+				}
+			} else {
+				for (auto &column : relation.info->columns) {
+					if (column.name != column.pg_name) {
+						return std::string();
+					}
+					names.push_back(column.pg_name);
+				}
+			}
+			if (names.empty()) {
+				return std::string();
+			}
+			for (auto &name : names) {
+				result += (result.empty() ? "" : ", ") + pgutil::WriteIdentifier(relation.binding) + "." +
+				          pgutil::WriteIdentifier(name);
+			}
+		}
+		// only the stars over tables: a star over a subquery or a CTE is the one Postgres expands the same way
+		return found && has_table ? result : std::string();
+	}
+
 	//! The columns a star expands to, false when they are not known
 	bool ExpandStar(const JSONValue &star, std::vector<std::pair<std::string, PType>> &columns) {
 		auto relation_name = star.GetString("relation_name");
@@ -1125,18 +1207,11 @@ private:
 			auto is_operator = expr.Get("is_operator");
 			auto filter = expr.Get("filter");
 			auto order_bys = expr.Get("order_bys");
-			if ((is_operator && is_operator->boolean) || (filter && filter->kind != JSONValue::Kind::NUL) ||
+			if ((filter && filter->kind != JSONValue::Kind::NUL) ||
 			    (order_bys && !order_bys->GetItems("orders").empty()) || !expr.GetString("schema").empty()) {
 				Decline("a column of a subquery without alias");
 			}
 			auto name = expr.GetString("function_name");
-			for (auto c : name) {
-				if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') {
-					Decline("a column of a subquery without alias");
-				}
-			}
-			auto distinct = expr.Get("distinct");
-			std::string result = name + "(" + (distinct && distinct->boolean ? "DISTINCT " : "");
 			std::vector<const JSONValue *> arguments;
 			for (auto &argument : expr.GetItems("arguments")) {
 				auto expression = argument.Get("expression");
@@ -1150,6 +1225,24 @@ private:
 					arguments.push_back(&child);
 				}
 			}
+			if (is_operator && is_operator->boolean) {
+				// as FunctionExpression::ToString writes an operator
+				bool symbolic = !name.empty() && name.find_first_not_of("+-*/%|<>=!~^&#@") == std::string::npos;
+				if (!symbolic || arguments.empty() || arguments.size() > 2) {
+					Decline("a column of a subquery without alias");
+				}
+				if (arguments.size() == 1) {
+					return "(" + name + "(" + ExpressionName(*arguments[0]) + "))";
+				}
+				return "(" + ExpressionName(*arguments[0]) + " " + name + " " + ExpressionName(*arguments[1]) + ")";
+			}
+			for (auto c : name) {
+				if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') {
+					Decline("a column of a subquery without alias");
+				}
+			}
+			auto distinct = expr.Get("distinct");
+			std::string result = name + "(" + (distinct && distinct->boolean ? "DISTINCT " : "");
 			for (idx_t i = 0; i < arguments.size(); i++) {
 				result += (i > 0 ? ", " : "") + ExpressionName(*arguments[i]);
 			}
@@ -2112,8 +2205,8 @@ private:
 		return std::string();
 	}
 
-	static void CheckColumnType(const PgColumnInfo &column) {
-		switch (column.type.id) {
+	static bool SupportsColumnType(const PgType &type, bool in_list = false) {
+		switch (type.id) {
 		case LogicalTypeId::BOOLEAN:
 		case LogicalTypeId::SMALLINT:
 		case LogicalTypeId::INTEGER:
@@ -2130,18 +2223,43 @@ private:
 		case LogicalTypeId::UUID:
 		case LogicalTypeId::BLOB:
 			break;
+		case LogicalTypeId::LIST:
+			// one-dimensional arrays
+			if (in_list || type.children.size() != 1 || !SupportsColumnType(type.children[0], true)) {
+				return false;
+			}
+			break;
 		default:
-			Decline("the column " + column.name + " of an unsupported type");
+			return false;
 		}
-		switch (column.type.info) {
+		if (in_list) {
+			// the elements are read as they are: no cast to the type DuckDB reads them as
+			return type.info == PgTypeAnnotation::STANDARD;
+		}
+		switch (type.info) {
 		case PgTypeAnnotation::STANDARD:
 		case PgTypeAnnotation::FIXED_LENGTH_CHAR:
 		case PgTypeAnnotation::NUMERIC_AS_DOUBLE:
 		case PgTypeAnnotation::CAST_TO_VARCHAR:
 		case PgTypeAnnotation::JSONB:
-			break;
+			return true;
 		default:
+			return false;
+		}
+	}
+
+	static void CheckColumnType(const PgColumnInfo &column) {
+		if (!SupportsColumnType(column.type)) {
 			Decline("the column " + column.name + " of an unsupported type");
+		}
+		if (column.type.id == LogicalTypeId::LIST && column.type.children[0].id == LogicalTypeId::VARCHAR) {
+			// arrays of types DuckDB reads as text (e.g. inet[]) compare differently
+			auto pg_type = pgutil::Lower(column.pg_type_sql);
+			bool text = pg_type == "text[]" || pg_type.rfind("character varying", 0) == 0 ||
+			            pg_type.rfind("varchar", 0) == 0 || pg_type == "name[]";
+			if (!text) {
+				Decline("the column " + column.name + " of an unsupported type");
+			}
 		}
 	}
 
@@ -2449,6 +2567,8 @@ private:
 		    {"date", LogicalTypeId::DATE},
 		    {"time", LogicalTypeId::TIME},
 		    {"timestamp", LogicalTypeId::TIMESTAMP},
+		    // the name DuckDB writes for TIMESTAMP when it folds a constant
+		    {"timestamp_us", LogicalTypeId::TIMESTAMP},
 		    {"datetime", LogicalTypeId::TIMESTAMP},
 		    {"timestamptz", LogicalTypeId::TIMESTAMP_TZ},
 		    {"interval", LogicalTypeId::INTERVAL},
@@ -2809,6 +2929,10 @@ private:
 				return PType(LogicalTypeId::DOUBLE);
 			}
 			if ((name == "+" || name == "-" || name == "*" || name == "%") && arguments.size() == 2) {
+				auto date_type = DateArithmeticType(name, arg_type(0), arg_type(1));
+				if (date_type.Known()) {
+					return date_type;
+				}
 				return CommonNumericType(arg_type(0), arg_type(1));
 			}
 			if (name == "-" && arguments.size() == 1) {
@@ -2869,6 +2993,11 @@ private:
 			break;
 		case LogicalTypeId::VARCHAR:
 			if (HasIdenticalTextFormat(source, true)) {
+				return cast(child);
+			}
+			if (IsDateTimeType(source)) {
+				// DuckDB formats dates and times like Postgres' ISO DateStyle
+				requires_iso_date_style = true;
 				return cast(child);
 			}
 			break;
@@ -3098,6 +3227,13 @@ private:
 				}
 			}
 			auto relation_name = expr.GetString("relation_name");
+			if (scopes.empty() || scopes.back().using_columns.empty()) {
+				// the columns the cached entries have: Postgres reports a column that does not exist any more
+				auto expanded = WriteExpandedStar(relation_name);
+				if (!expanded.empty()) {
+					return expanded;
+				}
+			}
 			if (!relation_name.empty()) {
 				return pgutil::WriteIdentifier(relation_name) + ".*";
 			}
@@ -3207,6 +3343,7 @@ private:
 			// write it once to learn the types of its scope, without changing what the query is written as
 			auto saved_index = unnamed_subquery_index;
 			auto saved_time_zone = requires_time_zone;
+			auto saved_date_style = requires_iso_date_style;
 			auto saved_scopes = scopes.size();
 			auto saved_cte_scopes = cte_scopes.size();
 			bool pushable = true;
@@ -3219,6 +3356,7 @@ private:
 			cte_scopes.resize(saved_cte_scopes);
 			unnamed_subquery_index = saved_index;
 			requires_time_zone = saved_time_zone;
+			requires_iso_date_style = saved_date_style;
 			if (!pushable) {
 				return PType();
 			}
@@ -3419,10 +3557,7 @@ private:
 			}
 			result = name + "(" + WriteArgumentList(arguments) + ")";
 		} else if (WINDOW_AGGREGATES.count(name) > 0) {
-			if ((name == "min" || name == "max") && !binary_collation && arguments.size() == 1 &&
-			    GetStringOrdering(InferType(*arguments[0])) != StringOrdering::NONE) {
-				Decline("the string ordering of the database differs from DuckDB's");
-			}
+			// min and max pin the collation of their argument, as aggregates do
 			result = WriteAggregateCall(name, arguments, false, std::string());
 		} else {
 			Decline("the window function " + name);
@@ -3589,8 +3724,17 @@ private:
 				auto left_type = InferType(left);
 				auto right_type = InferType(right);
 				if (!IsNumericType(left_type) || !IsNumericType(right_type)) {
-					// e.g. date arithmetic, which Postgres does differently
-					Decline("arithmetic on values that are not numbers");
+					auto date_type = DateArithmeticType(name, left_type, right_type);
+					if (!date_type.Known()) {
+						Decline("arithmetic on values that are not numbers");
+					}
+					if (left_type.id == LogicalTypeId::TIMESTAMP_TZ || right_type.id == LogicalTypeId::TIMESTAMP_TZ) {
+						// days and months are added in the time zone
+						requires_time_zone = true;
+					}
+					auto sql = "(" + WriteExpression(left) + " " + name + " " + WriteExpression(right) + ")";
+					// the difference of two dates is an integer in Postgres
+					return date_type.id == LogicalTypeId::BIGINT ? "CAST(" + sql + " AS BIGINT)" : sql;
 				}
 			}
 			if (name == "/" || name == "%" || name == "||") {
@@ -4787,11 +4931,13 @@ void PgDatabase::PushdownRemoteQuery(QueryPushdownInput &input) {
 	auto &transaction = input.GetTransaction().Cast<PgTransaction>();
 	std::string sql;
 	bool requires_time_zone;
+	bool requires_iso_date_style;
 	try {
 		PgSQLWriter writer(context, transaction, input, HasBinaryCollation(context));
 		writer.root = &node;
 		sql = writer.WriteQuery(node);
 		requires_time_zone = writer.requires_time_zone;
+		requires_iso_date_style = writer.requires_iso_date_style;
 	} catch (NotPushable &ex) {
 		debug(ex.reason);
 		return;
@@ -4803,6 +4949,10 @@ void PgDatabase::PushdownRemoteQuery(QueryPushdownInput &input) {
 			preliminary_queries.push_back(
 			    Value::Create(factory, varchar_t("SET LOCAL TimeZone = " + pgutil::WriteLiteral(*time_zone))));
 		}
+	}
+	if (requires_iso_date_style) {
+		// reverted at the end of the transaction
+		preliminary_queries.push_back(Value::Create(factory, varchar_t("SET LOCAL DateStyle = 'ISO'")));
 	}
 	input.SetFunctionName("postgres_query");
 	input.AddArgument(Value::Create(factory, varchar_t(name)));
