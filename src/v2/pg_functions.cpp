@@ -147,11 +147,7 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 	PgScanBindData bind;
 	bind.database_name = TextArgument(input, 0, function_name);
 	bind.sql = StripTrailingSemicolon(TextArgument(input, 1, function_name));
-	auto database = PgDatabase::Find(context, bind.database_name);
-	if (!database) {
-		ThrowError(ErrorCode::BINDER,
-		           "Failed to find attached database \"" + bind.database_name + "\" referenced in " + function_name);
-	}
+	auto database = &PgDatabase::FindOrThrow(context, bind.database_name);
 	bool prepare = true;
 	bool suppress_output = false;
 	bool return_changed_rows = false;
@@ -561,11 +557,7 @@ void ConfigurePoolExec(TableFunction::ExecInput &input) {
 // postgres_pin_connection / postgres_close_pinned_connection
 //===--------------------------------------------------------------------===//
 PgDatabase &FindDatabaseByName(Context &context, const std::string &name) {
-	auto database = PgDatabase::Find(context, name);
-	if (!database) {
-		ThrowError(ErrorCode::BINDER, "Failed to find attached database \"" + name + "\"");
-	}
-	return *database;
+	return PgDatabase::FindOrThrow(context, name);
 }
 
 void PinConnectionExec(ScalarFunction::ExecInput &input) {

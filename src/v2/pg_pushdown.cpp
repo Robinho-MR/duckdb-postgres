@@ -2908,6 +2908,18 @@ private:
 		if (b.id == LogicalTypeId::SQLNULL) {
 			return a;
 		}
+		// DuckDB compares a REAL with an integer or a DECIMAL as REAL, and a DOUBLE with a DECIMAL as DOUBLE
+		auto exact = [](const PType &type) {
+			return IsIntegerType(type) || type.id == LogicalTypeId::DECIMAL;
+		};
+		for (auto &pair : {std::make_pair(a, b), std::make_pair(b, a)}) {
+			if (pair.first.id == LogicalTypeId::FLOAT && exact(pair.second)) {
+				return pair.first;
+			}
+			if (pair.first.id == LogicalTypeId::DOUBLE && pair.second.id == LogicalTypeId::DECIMAL) {
+				return pair.first;
+			}
+		}
 		auto numeric = CommonNumericType(a, b);
 		if (numeric.Known()) {
 			return numeric;

@@ -120,7 +120,13 @@ dbconnector::pool::ConnectionPoolConfig PgConnectionPool::CreateConfig(Context &
 		auto value = UnsignedSetting(context, name);
 		return value ? *value : default_value;
 	};
-	config.max_connections = unsigned_setting("pg_pool_max_connections", config.max_connections);
+	auto default_max_connections = config.max_connections;
+	config.max_connections = unsigned_setting("pg_pool_max_connections", default_max_connections);
+	if (config.max_connections == default_max_connections) {
+		// the deprecated pg_connection_limit applies when pg_pool_max_connections is not set, as the original
+		// copies it into pg_pool_max_connections
+		config.max_connections = unsigned_setting("pg_connection_limit", default_max_connections);
+	}
 	config.wait_timeout_millis = unsigned_setting("pg_pool_wait_timeout_millis", config.wait_timeout_millis);
 	config.tl_cache_enabled = BooleanSetting(context, "pg_pool_enable_thread_local_cache", config.tl_cache_enabled);
 	config.max_lifetime_millis = unsigned_setting("pg_pool_max_lifetime_millis", config.max_lifetime_millis);
@@ -268,7 +274,14 @@ void PgTransaction::Commit(Context &context) {
 	}
 	started = false;
 	// the commit is not cancelled when the query is interrupted: its outcome would be unknown
-	auto result = connection->QueryNoInterrupt(&context, "COMMIT");
+	std::unique_ptr<PGResult> result;
+	try {
+		result = connection->QueryNoInterrupt(&context, "COMMIT");
+	} catch (...) {
+		// as the original: the connection goes back to the pool, whose reset reconnects it
+		connection = PgPooledConnection();
+		throw;
+	}
 	// Postgres ends a failed transaction with a rollback and reports that in the command tag only
 	bool stream_cancelled = connection->ResetStreamCancelled();
 	if (stream_cancelled && pgutil::CIEquals(PQcmdStatus(result->res), "ROLLBACK")) {
@@ -293,7 +306,7 @@ void PgTransaction::Rollback(Context &context) {
 			try {
 				connection->QueryNoInterrupt(&context, "ROLLBACK");
 			} catch (...) {
-				connection.Invalidate();
+				// as the original: the connection goes back to the pool, whose reset reconnects it
 				connection = PgPooledConnection();
 				return;
 			}
@@ -407,12 +420,23 @@ const std::vector<std::string> &PgTransaction::GetSchemaNames(Context &context) 
 	if (schemas_loaded) {
 		return schema_names;
 	}
-	std::string query = "SELECT nspname FROM pg_namespace";
 	auto &filter = database.GetSchemaFilter();
-	if (!filter.empty()) {
-		query += " WHERE nspname IN (" + pgutil::WriteLiteralsCommaSeparated(filter) + ")";
+	std::string query;
+	if (BooleanSetting(context, "pg_use_information_schema_introspection", false)) {
+		// as the original: information_schema.schemata without the system schemas
+		query = "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema', "
+		        "'pg_catalog', 'pg_toast')";
+		if (!filter.empty()) {
+			query += " AND schema_name IN (" + pgutil::WriteLiteralsCommaSeparated(filter) + ")";
+		}
+		query += " ORDER BY schema_name";
+	} else {
+		query = "SELECT nspname FROM pg_namespace";
+		if (!filter.empty()) {
+			query += " WHERE nspname IN (" + pgutil::WriteLiteralsCommaSeparated(filter) + ")";
+		}
+		query += " ORDER BY oid";
 	}
-	query += " ORDER BY oid";
 	auto result = Query(&context, query);
 	schema_names.clear();
 	for (idx_t row = 0; row < result->Count(); row++) {
@@ -738,11 +762,6 @@ VirtualCatalogEntry &PgTransaction::BuildEntry(Context &context, PgSchema &schem
 		info.AddColumn(column.name, column.type.ToLogicalType(factory));
 		if (column.not_null) {
 			info.SetColumnNotNull(i);
-		}
-		if (column.default_kind == 'd') {
-			info.SetColumnValue(i, VirtualTableInfo::ColumnValue::REMOTE_DEFAULT);
-		} else if (column.default_kind == 'g') {
-			info.SetColumnValue(i, VirtualTableInfo::ColumnValue::REMOTE_GENERATED);
 		}
 		if (!column.comment.empty()) {
 			info.SetColumnComment(i, column.comment);
@@ -1276,7 +1295,67 @@ public:
 			return;
 		}
 		auto &info = table.GetInfo();
-		if (columns.empty()) {
+		// as the original: a generated column takes only NULL, and a NULL in a column with a default is filled in by
+		// Postgres. The rows are written in runs that leave out the same columns
+		std::vector<VectorView> views;
+		std::vector<Vector> vectors;
+		vectors.reserve(columns.size());
+		for (idx_t c = 0; c < columns.size(); c++) {
+			vectors.push_back(chunk.GetVector(c));
+			vectors.back().Flatten();
+			views.push_back(vectors.back().GetView());
+			auto &column = info.columns[columns[c]];
+			if (column.default_kind != 'g') {
+				continue;
+			}
+			for (idx_t r = 0; r < count; r++) {
+				if (views[c].IsValid(r)) {
+					ThrowError(ErrorCode::INVALID_INPUT,
+					           "Cannot insert into a generated column \"" + column.pg_name + "\"");
+				}
+			}
+		}
+		auto uses_default = [&](idx_t c, idx_t r) {
+			auto kind = info.columns[columns[c]].default_kind;
+			return kind == 'g' || (kind == 'd' && !views[c].IsValid(r));
+		};
+		idx_t start = 0;
+		while (start < count) {
+			std::vector<bool> run_defaults(columns.size());
+			for (idx_t c = 0; c < columns.size(); c++) {
+				run_defaults[c] = uses_default(c, start);
+			}
+			idx_t end = start + 1;
+			for (; end < count; end++) {
+				bool same = true;
+				for (idx_t c = 0; c < columns.size() && same; c++) {
+					same = uses_default(c, end) == run_defaults[c];
+				}
+				if (!same) {
+					break;
+				}
+			}
+			WriteRun(context, transaction, chunk, run_defaults, start, end - start);
+			start = end;
+		}
+	}
+
+private:
+	void WriteRun(Context &context, PgTransaction &transaction, DataChunk &chunk, const std::vector<bool> &defaults,
+	              idx_t offset, idx_t count) {
+		auto &info = table.GetInfo();
+		std::vector<std::string> names;
+		std::vector<WriteColumn> write_columns;
+		for (idx_t c = 0; c < columns.size(); c++) {
+			if (defaults[c]) {
+				continue;
+			}
+			names.push_back(info.columns[columns[c]].pg_name);
+			auto vec = chunk.GetVector(c);
+			vec.Flatten();
+			write_columns.emplace_back(std::move(vec), srids[c]);
+		}
+		if (names.empty()) {
 			// every column is filled in by Postgres
 			transaction.Execute(&context, "INSERT INTO " + QualifiedPgName(info.schema, info.name) +
 			                                  " SELECT FROM generate_series(1, " + std::to_string(count) + ")");
@@ -1286,15 +1365,10 @@ public:
 		auto guard = transaction.LockConnection(&context, connection_ptr);
 		auto &connection = *connection_ptr;
 		auto state = PgCopyState::FromContext(context, format);
-		std::vector<std::string> names;
-		for (auto column : columns) {
-			names.push_back(info.columns[column].pg_name);
-		}
-		auto write_columns = GetWriteColumns(chunk, columns.size(), srids);
 		connection.BeginCopyTo(&context, PgCopyWriter::CopyQuery(info.schema, info.name, names, format));
 		PgCopyWriter writer(state);
 		writer.WriteHeader();
-		writer.WriteRows(context.GetFactory(), write_columns, 0, count);
+		writer.WriteRows(context.GetFactory(), write_columns, offset, count);
 		writer.WriteFooter();
 		writer.Flush(&context, connection);
 		connection.FinishCopy(&context);
@@ -2057,6 +2131,42 @@ PgDatabase *PgDatabase::Find(Context &context, const std::string &database_name)
 	return database ? &database->Cast<PgDatabase>() : nullptr;
 }
 
+PgDatabase &PgDatabase::FindOrThrow(Context &context, const std::string &database_name) {
+	auto database = Find(context, database_name);
+	if (database) {
+		return *database;
+	}
+	// as the original: a database that is attached but is not a Postgres database has its own message
+	bool attached = false;
+	try {
+		auto connection = context.Connect();
+		auto statement =
+		    connection.ParseSQL("SELECT 1 FROM duckdb_databases() WHERE lower(database_name) = lower(?)").Next();
+		std::vector<Value> values;
+		values.push_back(Value::Create(connection.GetFactory(), varchar_t(database_name)));
+		auto result = connection.Execute(statement, values);
+		auto chunk = result.FetchChunk();
+		attached = chunk && chunk.GetRowCount() > 0;
+	} catch (std::exception &) {
+		attached = false;
+	}
+	if (attached) {
+		ThrowError(ErrorCode::BINDER, "Attached database \"" + database_name + "\" does not refer to a Postgres database");
+	}
+	ThrowError(ErrorCode::BINDER, "Failed to find attached database \"" + database_name + "\"");
+}
+
+PgDatabase &PgDatabase::FindAttached(Context &context, const std::string &database_name) {
+	auto database = Find(context, database_name);
+	if (!database) {
+		// as the original's lookup of an attached database during execution
+		ThrowError(ErrorCode::INVALID_INPUT,
+		           "Attached PostgreSQL database not found in the specified client session, name: \"" + database_name +
+		               "\"");
+	}
+	return *database;
+}
+
 void PgTransaction::CheckExecutionWithoutTransaction() {
 	if (started) {
 		ThrowError(ErrorCode::INVALID,
@@ -2068,11 +2178,8 @@ void PgTransaction::CheckExecutionWithoutTransaction() {
 }
 
 PgTransaction &PgDatabase::GetTransaction(Context &context, const std::string &database_name, bool modifies) {
-	auto database = Find(context, database_name);
-	if (!database) {
-		ThrowError(ErrorCode::BINDER, "Failed to find attached Postgres database \"" + database_name + "\"");
-	}
-	return database->VirtualDatabase::GetTransaction(context, modifies).Cast<PgTransaction>();
+	auto &database = FindAttached(context, database_name);
+	return database.VirtualDatabase::GetTransaction(context, modifies).Cast<PgTransaction>();
 }
 
 static void PostgresScanToString(TableFunction::ToStringInput &input) {

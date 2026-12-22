@@ -323,6 +323,10 @@ public:
 	//! The transaction the connection of the context runs on the attached Postgres database of that name
 	static PgTransaction &GetTransaction(Context &context, const std::string &database_name, bool modifies);
 	static PgDatabase *Find(Context &context, const std::string &database_name);
+	//! The database, or the original's binder error for a database that is not attached or not a Postgres database
+	static PgDatabase &FindOrThrow(Context &context, const std::string &database_name);
+	//! The database, or the original's error for a database that was detached since the statement was bound
+	static PgDatabase &FindAttached(Context &context, const std::string &database_name);
 
 private:
 	void CheckCollation(Context &context);

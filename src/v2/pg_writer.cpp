@@ -274,6 +274,8 @@ WriteColumn::WriteColumn(Vector vec_p, int32_t srid_p) : vec(std::move(vec_p)), 
 	default:
 		break;
 	}
+	// a view can only be taken of a flat vector, e.g. not of the child of a list read from a dictionary
+	vec.Flatten();
 	view = vec.GetView();
 }
 

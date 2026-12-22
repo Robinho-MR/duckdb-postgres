@@ -301,10 +301,7 @@ void PostgresScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	auto &bind = input.GetBindData<PgScanBindData>();
 	auto &context = input.GetContext();
 	auto gstate = std::make_unique<PgScanGlobalState>();
-	auto database = PgDatabase::Find(context, bind.database_name);
-	if (!database) {
-		ThrowError(ErrorCode::BINDER, "Failed to find attached Postgres database \"" + bind.database_name + "\"");
-	}
+	auto database = &PgDatabase::FindAttached(context, bind.database_name);
 	gstate->database = database;
 	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 		gstate->column_ids.push_back(input.GetColumnIndex(i));
