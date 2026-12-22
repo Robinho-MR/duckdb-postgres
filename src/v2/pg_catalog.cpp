@@ -2628,13 +2628,21 @@ std::vector<std::string> ExtractSchemas(const Value &value) {
 }
 
 //! The number of code points of a valid UTF-8 string, or -1
-//! Whether a code point takes two columns in a terminal: East Asian wide and fullwidth characters and emoji
-bool IsWideCodepoint(uint32_t cp) {
-	return (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0x303E) || (cp >= 0x3041 && cp <= 0x33FF) ||
-	       (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xA000 && cp <= 0xA4CF) ||
-	       (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE4F) ||
-	       (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1F64F) ||
-	       (cp >= 0x1F900 && cp <= 0x1F9FF) || (cp >= 0x20000 && cp <= 0x3FFFD);
+//! The terminal columns of a code point, approximating Utf8Proc::RenderWidth: 0 for combining marks and zero-width
+//! characters, 2 for East Asian wide (W) and fullwidth (F) characters and emoji, otherwise 1
+int64_t CodepointWidth(uint32_t cp) {
+	if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+	    (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x20D0 && cp <= 0x20FF) || (cp >= 0xFE00 && cp <= 0xFE0F) ||
+	    (cp >= 0xFE20 && cp <= 0xFE2F)) {
+		return 0;
+	}
+	bool wide = (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0x303E) || (cp >= 0x3041 && cp <= 0x33FF) ||
+	            (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xA000 && cp <= 0xA4CF) ||
+	            (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE4F) ||
+	            (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1F64F) ||
+	            (cp >= 0x1F680 && cp <= 0x1F6FF) || (cp >= 0x1F900 && cp <= 0x1F9FF) ||
+	            (cp >= 0x1FA70 && cp <= 0x1FAFF) || (cp >= 0x20000 && cp <= 0x3FFFD);
+	return wide ? 2 : 1;
 }
 
 //! The number of terminal columns the text takes, or -1 when it is not valid UTF-8
@@ -2655,7 +2663,7 @@ int64_t Utf8RenderWidth(const std::string &text) {
 			cp = (cp << 6) | (next & 0x3F);
 		}
 		i += size;
-		width += IsWideCodepoint(cp) ? 2 : 1;
+		width += CodepointWidth(cp);
 	}
 	return width;
 }

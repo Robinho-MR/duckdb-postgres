@@ -64,6 +64,18 @@ ATTACH 'dbname=nope' AS d (TYPE POSTGRES, CONNECT_DISPLAY repeat('日', 513))
 ----
 must be at most 1024 columns wide, was 1026
 
+# a fullwidth form takes two columns
+statement error
+ATTACH 'dbname=nope' AS d (TYPE POSTGRES, CONNECT_DISPLAY repeat(chr(65313), 513))
+----
+must be at most 1024 columns wide, was 1026
+
+# a combining mark takes none
+statement error
+ATTACH 'dbname=nope' AS d (TYPE POSTGRES, CONNECT_DISPLAY repeat('e' || chr(769), 1025))
+----
+must be at most 1024 columns wide, was 1025
+
 # unrecognized options are still rejected
 statement error
 ATTACH 'dbname=nope' AS d (TYPE POSTGRES, CONNECT_DISPLAY_NAME 'rds://my-instance')
@@ -86,6 +98,16 @@ Unable to connect to Postgres at
 
 statement error
 ATTACH 'dbname=nope' AS d (TYPE POSTGRES, CONNECT_DISPLAY repeat('日', 512))
+----
+Unable to connect to Postgres at
+
+statement error
+ATTACH 'dbname=nope' AS d (TYPE POSTGRES, CONNECT_DISPLAY repeat(chr(65313), 512))
+----
+Unable to connect to Postgres at
+
+statement error
+ATTACH 'dbname=nope' AS d (TYPE POSTGRES, CONNECT_DISPLAY repeat('e' || chr(769), 1024))
 ----
 Unable to connect to Postgres at
 
