@@ -450,7 +450,7 @@ bool PgTransaction::HasWritten(Context &context) {
 }
 
 std::vector<std::unique_ptr<PGResult>> PgTransaction::ExecuteCatalogQueries(Context &context,
-                                                                           const std::string &queries) {
+                                                                            const std::string &queries) {
 	if (SeesCurrentCatalog(context) || HasWritten(context)) {
 		return ExecuteQueries(&context, queries);
 	}
@@ -684,7 +684,7 @@ JOIN pg_class c ON c.oid = t.typrelid
 JOIN pg_attribute a ON a.attrelid = c.oid
 JOIN pg_type at ON a.atttypid = at.oid
 JOIN pg_namespace an ON at.typnamespace = an.oid
-WHERE t.typtype = 'c' AND c.relkind = 'c' AND a.attnum > 0 AND NOT a.attisdropped
+WHERE t.typtype = 'c' AND c.relkind IN ('c', 'r', 'v', 'm', 'f', 'p') AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY n.oid, t.oid, a.attnum;
 )");
 	if (results.size() != 2) {
@@ -747,6 +747,46 @@ const PgType *PgDatabase::LookupType(Context &context, PgTransaction &transactio
 	LoadTypes(context, transaction);
 	auto entry = custom_types.find({schema, name});
 	return entry == custom_types.end() ? nullptr : &entry->second;
+}
+
+bool PgDatabase::FindType(Context &context, PgTransaction &transaction, const std::string &schema,
+                          const std::string &name, std::string &pg_name, PgType &type) {
+	std::lock_guard<std::recursive_mutex> guard(type_lock);
+	LoadTypes(context, transaction);
+	auto entry = custom_types.find({schema, name});
+	if (entry == custom_types.end()) {
+		for (entry = custom_types.begin(); entry != custom_types.end(); entry++) {
+			if (entry->first.first == schema && pgutil::CIEquals(entry->first.second, name)) {
+				break;
+			}
+		}
+	}
+	if (entry == custom_types.end()) {
+		return false;
+	}
+	pg_name = entry->first.second;
+	type = entry->second;
+	return true;
+}
+
+std::vector<std::pair<std::string, PgType>> PgDatabase::ListTypes(Context &context, PgTransaction &transaction,
+                                                                  const std::string &schema) {
+	std::lock_guard<std::recursive_mutex> guard(type_lock);
+	LoadTypes(context, transaction);
+	std::vector<std::pair<std::string, PgType>> result;
+	for (auto &entry : custom_types) {
+		if (entry.first.first == schema) {
+			result.emplace_back(entry.first.second, entry.second);
+		}
+	}
+	return result;
+}
+
+void PgDatabase::InvalidateTypes() {
+	std::lock_guard<std::recursive_mutex> guard(type_lock);
+	retired_types.push_back(std::move(custom_types));
+	custom_types.clear();
+	types_loaded = false;
 }
 
 namespace {
@@ -1610,8 +1650,7 @@ void PgTableSet::SetEntryLoaded(Context &context, const std::string &name, const
 	staleness.checked_at = check.checked_at;
 }
 
-void PgTableSet::SetEntryModified(Context &context, PgTransaction &transaction, const std::string &name,
-                                  bool dropped) {
+void PgTableSet::SetEntryModified(Context &context, PgTransaction &transaction, const std::string &name, bool dropped) {
 	auto mode = StalenessMode(context);
 	if (mode == PgStalenessMode::WHOLE_SET) {
 		// the marker is read on the connection of the transaction, which sees the change
@@ -1643,8 +1682,7 @@ PgCatalogItem *PgTableSet::LoadModifiedEntry(Context &context, PgTransaction &tr
 	return result;
 }
 
-void PgTableSet::EntryModified(Context &context, PgTransaction &transaction, const std::string &name,
-                               bool dropped) {
+void PgTableSet::EntryModified(Context &context, PgTransaction &transaction, const std::string &name, bool dropped) {
 	transaction.SetWritten();
 	SetEntryModified(context, transaction, name, dropped);
 }
@@ -1884,6 +1922,72 @@ void PgSchema::DropView(VirtualViewEntry &view, ViewDropInput &input) {
 	transaction.Execute(&input.GetContext(), sql);
 	tables->DropEntry(input.GetContext(), transaction, std::string(view.GetName()));
 	if (input.IsCascade()) {
+		tables->ClearEntries();
+	}
+}
+
+std::optional<LogicalType> PgSchema::FindType(TypeFindInput &input) {
+	auto &context = input.GetContext();
+	std::string type_name;
+	PgType type;
+	if (!GetPgDatabase().FindType(context, GetPgTransaction(input), pg_name, std::string(input.GetName()), type_name,
+	                              type)) {
+		return std::nullopt;
+	}
+	auto &factory = context.GetFactory();
+	return type.ToLogicalType(factory).WithAlias(factory, type_name);
+}
+
+void PgSchema::ListTypes(TypeListInput &input) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	for (auto &entry : GetPgDatabase().ListTypes(context, GetPgTransaction(input), pg_name)) {
+		input.Add(entry.first, entry.second.ToLogicalType(factory).WithAlias(factory, entry.first));
+	}
+}
+
+static std::string CreateTypeSQL(const std::string &qualified_name, const LogicalType &type) {
+	std::string sql = "CREATE TYPE " + qualified_name + " AS ";
+	switch (type.GetTypeId()) {
+	case LogicalTypeId::ENUM:
+		sql += "ENUM(";
+		for (idx_t i = 0; i < type.GetEnumSize(); i++) {
+			sql += (i > 0 ? ", " : "") + pgutil::WriteLiteral(type.GetEnumValue(i));
+		}
+		return sql + ")";
+	case LogicalTypeId::STRUCT:
+		sql += "(";
+		for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+			sql += (i > 0 ? ", " : "") + pgutil::WriteIdentifier(type.GetStructChildName(i)) + " " +
+			       DuckDBTypeToPostgres(type.GetStructChildType(i));
+		}
+		return sql + ")";
+	default:
+		ThrowError(ErrorCode::BINDER, "Unsupported type for CREATE TYPE in Postgres");
+	}
+}
+
+void PgSchema::CreateType(TypeCreateInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	auto sql = CreateTypeSQL(QualifiedPgName(pg_name, std::string(input.GetName())), input.GetType());
+	transaction.Execute(&input.GetContext(), sql);
+	GetPgDatabase().InvalidateTypes();
+}
+
+void PgSchema::DropType(TypeDropInput &input) {
+	auto &transaction = GetPgTransaction(input);
+	auto &context = input.GetContext();
+	std::string type_name(input.GetName());
+	PgType type;
+	GetPgDatabase().FindType(context, transaction, pg_name, std::string(input.GetName()), type_name, type);
+	std::string sql = "DROP TYPE " + QualifiedPgName(pg_name, type_name);
+	if (input.IsCascade()) {
+		sql += " CASCADE";
+	}
+	transaction.Execute(&context, sql);
+	GetPgDatabase().InvalidateTypes();
+	if (input.IsCascade()) {
+		// the columns of the type are dropped with it
 		tables->ClearEntries();
 	}
 }
@@ -3032,7 +3136,8 @@ PgDatabase &PgDatabase::FindOrThrow(Context &context, const std::string &databas
 		attached = false;
 	}
 	if (attached) {
-		ThrowError(ErrorCode::BINDER, "Attached database \"" + database_name + "\" does not refer to a Postgres database");
+		ThrowError(ErrorCode::BINDER,
+		           "Attached database \"" + database_name + "\" does not refer to a Postgres database");
 	}
 	ThrowError(ErrorCode::BINDER, "Failed to find attached database \"" + database_name + "\"");
 }

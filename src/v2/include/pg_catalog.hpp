@@ -162,9 +162,9 @@ public:
 	void ReleaseStream(PgResultStream &stream);
 
 	//! Runs queries that read the catalog for a cache that is checked for changes made in Postgres. A transaction that
-	//! has taken its snapshot in an earlier statement (REPEATABLE READ) reads the catalog as it was then, while Postgres
-	//! runs the statements of the transaction with the catalog as it is now: such a transaction reads the catalog on
-	//! another connection, unless it has changed something itself (only its own connection sees that)
+	//! has taken its snapshot in an earlier statement (REPEATABLE READ) reads the catalog as it was then, while
+	//! Postgres runs the statements of the transaction with the catalog as it is now: such a transaction reads the
+	//! catalog on another connection, unless it has changed something itself (only its own connection sees that)
 	std::vector<std::unique_ptr<PGResult>> ExecuteCatalogQueries(Context &context, const std::string &queries);
 	//! The transaction has written something in Postgres
 	void SetWritten() {
@@ -375,6 +375,10 @@ public:
 	void ListIndexes(IndexListInput &input) override;
 	VirtualIndexEntry *CreateIndex(VirtualTableEntry &table, IndexCreateInput &input) override;
 	void DropIndex(VirtualIndexEntry &index, IndexDropInput &input) override;
+	std::optional<LogicalType> FindType(TypeFindInput &input) override;
+	void ListTypes(TypeListInput &input) override;
+	void CreateType(TypeCreateInput &input) override;
+	void DropType(TypeDropInput &input) override;
 
 	PgDatabase &GetPgDatabase();
 	const std::shared_ptr<PgTableSet> &GetTables() {
@@ -498,6 +502,13 @@ public:
 	void InvalidateSchemaNames();
 	const PgType *LookupType(Context &context, PgTransaction &transaction, const std::string &schema,
 	                         const std::string &name);
+	//! A type of the schema by its name, matched case-insensitively when no name matches exactly
+	bool FindType(Context &context, PgTransaction &transaction, const std::string &schema, const std::string &name,
+	              std::string &pg_name, PgType &type);
+	std::vector<std::pair<std::string, PgType>> ListTypes(Context &context, PgTransaction &transaction,
+	                                                      const std::string &schema);
+	//! The types are read again when they are used the next time
+	void InvalidateTypes();
 	//! Forgets what was read of the catalog of Postgres
 	void ClearCache();
 	//! The same for all the attached Postgres databases
