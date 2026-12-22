@@ -1098,6 +1098,12 @@ std::vector<PgTableInfo> PgTableSet::ParseTables(Context &context, PgTransaction
 			}
 			if (valid) {
 				info.constraints.push_back((contype == "p" ? "PRIMARY KEY (" : "UNIQUE (") + columns + ")");
+				if (contype == "p") {
+					info.primary_key.clear();
+					for (auto &key : pgutil::Split(conkey.substr(1, conkey.size() - 2), ',')) {
+						info.primary_key.push_back(info.columns[attnum_to_column[std::stoll(key)]].name);
+					}
+				}
 			}
 			continue;
 		}
@@ -1111,6 +1117,11 @@ std::vector<PgTableInfo> PgTableSet::ParseTables(Context &context, PgTransaction
 		type_data.array_dimensions = result.GetInt64(row, 7);
 		if (!result.IsNull(row, 10)) {
 			type_data.type_schema = result.GetString(row, 10);
+		}
+		if (!information_schema && type_data.array_dimensions == 0 && !type_data.type_schema.empty() &&
+		    !result.IsNull(row, 5) && result.GetString(row, 5).rfind('_', 0) != 0) {
+			column.pg_type_name =
+			    pgutil::WriteIdentifier(type_data.type_schema) + "." + pgutil::WriteIdentifier(type_data.type_name);
 		}
 		type_data.redshift = database.GetVersion().type_v == PostgresInstanceType::REDSHIFT;
 		column.type = PostgresTypeToDuckDB(config, type_data, lookup);
@@ -2907,6 +2918,10 @@ PgDatabase::PgDatabase(VirtualCatalog::AttachInput &input)
 	if (version.type_v != PostgresInstanceType::REDSHIFT) {
 		// Redshift speaks a different SQL dialect
 		input.EnableQueryPushdown();
+		if (remote_pushdown) {
+			// INSERT, UPDATE, DELETE and MERGE are offered too; those this database does not claim run in DuckDB
+			input.EnableStatementPushdown();
+		}
 	}
 	input.EnableConnect();
 	RegisterDatabase(this);

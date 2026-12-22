@@ -45,6 +45,8 @@ struct PgColumnInfo {
 	PgType type;
 	//! The type of the column as Postgres writes it, e.g. "character varying(10)"
 	std::string pg_type_sql;
+	//! The schema-qualified name of the Postgres type, empty for arrays or when it is not known
+	std::string pg_type_name;
 	bool not_null = false;
 	//! 'd' for a default of Postgres, 'g' for a generated column, 0 otherwise
 	char default_kind = 0;
@@ -58,6 +60,8 @@ struct PgTableInfo {
 	std::vector<PgColumnInfo> columns;
 	//! PRIMARY KEY and UNIQUE constraints, in DuckDB's SQL
 	std::vector<std::string> constraints;
+	//! The (DuckDB) names of the columns of the primary key
+	std::vector<std::string> primary_key;
 	int64_t pages = 0;
 	bool has_children = false;
 	std::string comment;

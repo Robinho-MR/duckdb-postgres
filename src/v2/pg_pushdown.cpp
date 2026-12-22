@@ -1,6 +1,7 @@
 #include "pg_catalog.hpp"
 #include "pg_common.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cerrno>
@@ -2330,6 +2331,12 @@ private:
 					return pgutil::WriteIdentifier(alias);
 				}
 				ResolvedColumn resolved;
+				if (on_conflict_target && i == on_conflict_scope &&
+				    FindRelationColumn(*on_conflict_target, name, resolved)) {
+					// unqualified columns of ON CONFLICT DO UPDATE are the existing row in DuckDB, in Postgres they
+					// could also be the excluded one
+					return WriteResolvedColumn(resolved, on_conflict_target->binding);
+				}
 				if (ResolveInScope(scopes[i - 1], name, resolved)) {
 					return WriteResolvedColumn(resolved, std::string());
 				}
@@ -2370,7 +2377,9 @@ private:
 			for (idx_t i = scopes.size(); i > 0; i--) {
 				ResolvedColumn resolved;
 				try {
-					if (!ResolveInScope(scopes[i - 1], name, resolved)) {
+					bool on_conflict_column = on_conflict_target && i == on_conflict_scope &&
+					                          FindRelationColumn(*on_conflict_target, name, resolved);
+					if (!on_conflict_column && !ResolveInScope(scopes[i - 1], name, resolved)) {
 						continue;
 					}
 				} catch (NotPushable &) {
@@ -4825,6 +4834,801 @@ private:
 		return result + ")";
 	}
 
+	//===--------------------------------------------------------------------===//
+	// Modifications
+	//===--------------------------------------------------------------------===//
+public:
+	//! Writes an INSERT, UPDATE, DELETE or MERGE as one Postgres statement; `has_returning` tells whether it returns
+	//! rows rather than the number of changed rows
+	std::string WriteModification(const JSONValue &node, bool &has_returning) {
+		if (Present(node.Get("modifiers"))) {
+			Decline("a modification with ORDER BY or LIMIT");
+		}
+		has_returning = Present(node.Get("returning_list"));
+		std::string with;
+		bool has_ctes = WriteCTEMap(node, with);
+		auto type = node.GetString("type");
+		std::string result;
+		if (type == "UPDATE_QUERY_NODE") {
+			result = WriteUpdate(node);
+		} else if (type == "DELETE_QUERY_NODE") {
+			result = WriteDelete(node);
+		} else if (type == "INSERT_QUERY_NODE") {
+			result = WriteInsert(node);
+		} else if (type == "MERGE_QUERY_NODE") {
+			result = WriteMerge(node);
+		} else {
+			Decline("a modification of type " + type);
+		}
+		if (has_ctes) {
+			cte_scopes.pop_back();
+		}
+		return with + result;
+	}
+
+private:
+	//! Whether a member is there: not null, and not an empty string, list or object
+	static bool Present(const JSONValue *value) {
+		if (!value) {
+			return false;
+		}
+		switch (value->kind) {
+		case JSONValue::Kind::NUL:
+			return false;
+		case JSONValue::Kind::STRING:
+			return !value->text.empty();
+		case JSONValue::Kind::ARRAY:
+			return !value->items.empty();
+		case JSONValue::Kind::OBJECT:
+			return !value->members.empty();
+		case JSONValue::Kind::BOOLEAN:
+			return value->boolean;
+		default:
+			return true;
+		}
+	}
+
+	//! Declines a node with a clause the writer does not know
+	static void CheckMembers(const JSONValue &node, std::initializer_list<const char *> known) {
+		for (auto &member : node.members) {
+			bool found = false;
+			for (auto key : known) {
+				found = found || member.first == key;
+			}
+			if (!found && Present(&member.second)) {
+				Decline("the clause " + member.first);
+			}
+		}
+	}
+
+	static bool IsTrue(const JSONValue *value) {
+		return value && value->kind == JSONValue::Kind::BOOLEAN && value->boolean;
+	}
+
+	//! Writes the table a modification writes into the innermost scope, which must be a table of the database
+	const Relation &WriteTarget(const JSONValue *ref, std::string &sql) {
+		if (!ref || ref->GetString("type") != "BASE_TABLE") {
+			Decline("a modification of something else than a table");
+		}
+		if (FindCTE(ref->GetString("table_name"))) {
+			Decline("a modification of a CTE");
+		}
+		if (Present(ref->Get("column_name_alias"))) {
+			Decline("a modified table with column aliases");
+		}
+		auto &relations = scopes.back().relations;
+		auto start = relations.size();
+		sql = WriteTableRef(*ref, false, relations);
+		if (relations.size() != start + 1 || !relations.back().info) {
+			Decline("a modification of something else than a table");
+		}
+		if (relations.back().info->is_view) {
+			Decline("a modification of a view");
+		}
+		return relations.back();
+	}
+
+	//! The Postgres type values assigned to the column must be converted to, when DuckDB reads the column with a type
+	//! that does not correspond to it (e.g. json, enums). Empty for regular columns, "?" when it is not known.
+	static std::string NativeColumnType(const PgColumnInfo &column) {
+		bool native =
+		    column.type.info != PgTypeAnnotation::STANDARD && column.type.info != PgTypeAnnotation::FIXED_LENGTH_CHAR;
+		if (column.type.id == LogicalTypeId::VARCHAR && !ColumnReadType(column).empty()) {
+			native = true;
+		}
+		if (column.type.id == LogicalTypeId::ENUM || column.type.id == LogicalTypeId::STRUCT ||
+		    column.type.id == LogicalTypeId::LIST) {
+			native = native || column.type.id != LogicalTypeId::LIST || !SupportsColumnType(column.type);
+		}
+		if (!native) {
+			return std::string();
+		}
+		return column.pg_type_name.empty() ? std::string("?") : column.pg_type_name;
+	}
+
+	bool IsNullOrDefault(const JSONValue &expr) {
+		if (expr.GetString("class") == "DEFAULT") {
+			return true;
+		}
+		Constant constant;
+		return TryGetConstant(expr, constant) && constant.is_null;
+	}
+
+	//! Converts an expression of the type `source` to the type of the column, as DuckDB does when it assigns it
+	std::string WriteAssignmentCast(const std::string &expr, const PType &source, const PgColumnInfo &column) {
+		auto native = NativeColumnType(column);
+		if (!native.empty()) {
+			if (native == "?" || column.type.id != LogicalTypeId::VARCHAR) {
+				Decline("an assignment to the column " + column.name + " of a type DuckDB does not read natively");
+			}
+			// DuckDB converts the value to a string, which Postgres parses
+			auto text = source.id == LogicalTypeId::VARCHAR ? expr : WriteCast(expr, source, LogicalTypeId::VARCHAR);
+			return "CAST(" + text + " AS " + native + ")";
+		}
+		if (!SupportsColumnType(column.type)) {
+			Decline("an assignment to the column " + column.name + " of an unsupported type");
+		}
+		return WriteCast(expr, source, PType::FromPg(column.type));
+	}
+
+	//! A value assigned to a column, by SET, VALUES or MERGE ... INSERT
+	std::string WriteAssignment(const JSONValue &expr, const PgColumnInfo &column) {
+		if (expr.GetString("class") == "DEFAULT") {
+			return "DEFAULT";
+		}
+		Constant constant;
+		bool is_constant = TryGetConstant(expr, constant);
+		if (is_constant && constant.is_null) {
+			return "NULL";
+		}
+		auto native = NativeColumnType(column);
+		if (!native.empty()) {
+			auto &names = expr.GetItems("column_names");
+			if (expr.GetString("class") == "COLUMN_REF" && names.size() == 2 && CIEquals(names[0].text, "excluded") &&
+			    CIEquals(names[1].text, column.name)) {
+				// the value of the same column
+				return "\"excluded\"." + pgutil::WriteIdentifier(column.pg_name);
+			}
+			if (is_constant && constant.type.id == LogicalTypeId::VARCHAR) {
+				if (column.type.id == LogicalTypeId::ENUM && column.type.enum_index.count(constant.text) == 0) {
+					// DuckDB reports the error
+					Decline("an invalid value for the enum column " + column.name);
+				}
+				if (column.type.id != LogicalTypeId::VARCHAR && column.type.id != LogicalTypeId::ENUM) {
+					Decline("an assignment to the column " + column.name + " of a type DuckDB does not read natively");
+				}
+				// an untyped literal, which Postgres converts to the column type
+				return WriteConstant(constant);
+			}
+		} else if (is_constant) {
+			// constants are cast with DuckDB's semantics
+			Constant cast;
+			if (!SupportsColumnType(column.type) || !CastConstant(constant, PType::FromPg(column.type), cast)) {
+				Decline("a constant DuckDB cannot cast to the type of the column " + column.name);
+			}
+			return WriteConstant(cast);
+		}
+		auto source = InferType(expr);
+		if (!source.Known()) {
+			Decline("an assigned value of an unknown type");
+		}
+		return WriteAssignmentCast(WriteExpression(expr), source, column);
+	}
+
+	//! The SET list of an UPDATE, of ON CONFLICT DO UPDATE or of MERGE ... UPDATE
+	std::string WriteSetClause(const JSONValue &set_info, const PgTableInfo &info) {
+		auto &columns = set_info.GetItems("columns");
+		auto &expressions = set_info.GetItems("expressions");
+		if (columns.empty() || columns.size() != expressions.size()) {
+			Decline("an UPDATE without assignments");
+		}
+		std::string result;
+		std::vector<const PgColumnInfo *> assigned;
+		for (idx_t i = 0; i < columns.size(); i++) {
+			if (columns[i].kind != JSONValue::Kind::STRING) {
+				Decline("the assignment of a nested column");
+			}
+			auto column = FindTableColumn(info, columns[i].text);
+			if (!column || column->default_kind == 'g') {
+				// DuckDB reports the error
+				Decline("the assignment of the unknown or generated column " + columns[i].text);
+			}
+			for (auto previous : assigned) {
+				if (previous == column) {
+					Decline("two assignments of the column " + column->name);
+				}
+			}
+			assigned.push_back(column);
+			result += (i > 0 ? ", " : "") + pgutil::WriteIdentifier(column->pg_name) + " = " +
+			          WriteAssignment(expressions[i], *column);
+		}
+		return result;
+	}
+
+	//! The RETURNING clause: the columns are cast to the types DuckDB gives them, and named as DuckDB names them
+	std::string WriteReturning(const JSONValue &node, const Relation &target) {
+		auto returning = node.Get("returning_list");
+		if (!Present(returning)) {
+			return std::string();
+		}
+		std::string result;
+		auto add = [&](const std::string &sql, const std::string &name, idx_t index) {
+			result += (result.empty() ? " RETURNING " : ", ") + sql + " AS " +
+			          pgutil::WriteIdentifier(ColumnAlias(name, index));
+		};
+		idx_t index = 0;
+		for (auto &expr : returning->items) {
+			auto expression_class = expr.GetString("class");
+			if (expression_class == "STAR") {
+				CheckMembers(expr, {"class", "type", "alias", "relation_name"});
+				auto relation_name = expr.GetString("relation_name");
+				if (!relation_name.empty() && !CIEquals(relation_name, target.binding)) {
+					Decline("RETURNING of the columns of another table");
+				}
+				// the columns of the modified table, also with FROM or USING
+				for (auto &column : target.info->columns) {
+					ResolvedColumn resolved;
+					resolved.relation = &target;
+					resolved.column = &column;
+					resolved.found = true;
+					add(WriteResolvedColumn(resolved, target.binding), column.name, index++);
+				}
+				continue;
+			}
+			auto sql = WriteExpression(expr);
+			auto alias = expr.GetString("alias");
+			if (expression_class != "COLUMN_REF") {
+				auto type = InferType(expr);
+				if (!type.Known() || type.id == LogicalTypeId::SQLNULL) {
+					Decline("a RETURNING expression of an unknown type");
+				}
+				sql = "CAST(" + sql + " AS " + WriteType(type) + ")";
+			} else if (!ColumnRefType(expr).Known()) {
+				Decline("a RETURNING column of an unknown type");
+			}
+			std::string name = alias;
+			if (name.empty()) {
+				auto &names = expr.GetItems("column_names");
+				name = expression_class == "COLUMN_REF" && !names.empty() ? names.back().text : ExpressionName(expr);
+			}
+			add(sql, name, index++);
+		}
+		return result;
+	}
+
+	std::string WriteUpdate(const JSONValue &node) {
+		CheckMembers(node, {"type", "modifiers", "cte_map", "table", "from_table", "returning_list", "set_info",
+		                    "prioritize_table_when_binding"});
+		if (IsTrue(node.Get("prioritize_table_when_binding"))) {
+			Decline("an UPDATE that binds its table first");
+		}
+		auto set_info = node.Get("set_info");
+		if (!set_info || set_info->kind != JSONValue::Kind::OBJECT) {
+			Decline("an UPDATE without SET");
+		}
+		CheckMembers(*set_info, {"condition", "columns", "expressions"});
+		scopes.emplace_back();
+		std::string target_sql;
+		auto target = WriteTarget(node.Get("table"), target_sql);
+		auto &info = *target.info;
+		std::string from_sql;
+		auto from_table = node.Get("from_table");
+		if (Present(from_table)) {
+			from_sql = " FROM " + WriteTableRef(*from_table, false, scopes.back().relations);
+		}
+		std::string result = "UPDATE " + target_sql + " SET " + WriteSetClause(*set_info, info) + from_sql;
+		auto condition = set_info->Get("condition");
+		if (Present(condition)) {
+			result += " WHERE " + WriteExpression(*condition);
+		}
+		result += WriteReturning(node, target);
+		scopes.pop_back();
+		return result;
+	}
+
+	std::string WriteDelete(const JSONValue &node) {
+		CheckMembers(node, {"type", "modifiers", "cte_map", "condition", "table", "using_clauses", "returning_list"});
+		scopes.emplace_back();
+		std::string target_sql;
+		auto target = WriteTarget(node.Get("table"), target_sql);
+		std::string result = "DELETE FROM " + target_sql;
+		auto &using_clauses = node.GetItems("using_clauses");
+		for (idx_t i = 0; i < using_clauses.size(); i++) {
+			result += (i == 0 ? " USING " : ", ") + WriteTableRef(using_clauses[i], false, scopes.back().relations);
+		}
+		auto condition = node.Get("condition");
+		if (Present(condition)) {
+			result += " WHERE " + WriteExpression(*condition);
+		}
+		result += WriteReturning(node, target);
+		scopes.pop_back();
+		return result;
+	}
+
+	//! The rows of an INSERT ... VALUES, null when the query is something else
+	static const std::vector<JSONValue> *InsertedValues(const JSONValue &select) {
+		if (select.GetString("type") != "SELECT_NODE" || Present(select.Get("where_clause")) ||
+		    Present(select.Get("modifiers")) || Present(select.Get("cte_map")) ||
+		    Present(select.Get("group_expressions")) || Present(select.Get("having"))) {
+			return nullptr;
+		}
+		auto &select_list = select.GetItems("select_list");
+		if (select_list.size() != 1 || select_list[0].GetString("class") != "STAR" ||
+		    !select_list[0].GetString("relation_name").empty()) {
+			return nullptr;
+		}
+		auto from_table = select.Get("from_table");
+		if (!from_table || from_table->GetString("type") != "EXPRESSION_LIST" || Present(from_table->Get("alias"))) {
+			return nullptr;
+		}
+		auto values = from_table->Get("values");
+		return values ? &values->items : nullptr;
+	}
+
+	std::string WriteInsert(const JSONValue &node) {
+		CheckMembers(node, {"type", "modifiers", "cte_map", "select_statement", "columns", "table", "schema", "catalog",
+		                    "returning_list", "on_conflict_info", "table_ref", "default_values", "column_order",
+		                    "qualified_name"});
+		auto column_order = node.GetString("column_order");
+		if (!column_order.empty() && column_order != "INSERT_BY_POSITION") {
+			Decline("INSERT BY NAME");
+		}
+		scopes.emplace_back();
+		std::string target_sql;
+		auto table_ref = node.Get("table_ref");
+		JSONValue synthesized;
+		if (!table_ref || table_ref->kind != JSONValue::Kind::OBJECT) {
+			synthesized.kind = JSONValue::Kind::OBJECT;
+			auto string_member = [&](const char *key, const std::string &text) {
+				JSONValue value;
+				value.kind = JSONValue::Kind::STRING;
+				value.text = text;
+				synthesized.members.emplace_back(key, std::move(value));
+			};
+			string_member("type", "BASE_TABLE");
+			string_member("catalog_name", node.GetString("catalog"));
+			string_member("schema_name", node.GetString("schema"));
+			string_member("table_name", node.GetString("table"));
+			table_ref = &synthesized;
+		}
+		auto target = WriteTarget(table_ref, target_sql);
+		auto &info = *target.info;
+		// the inserted values do not see the table, ON CONFLICT and RETURNING do
+		scopes.back().relations.clear();
+		// the columns inserted into, in the order of the values
+		std::vector<const PgColumnInfo *> columns;
+		auto &column_names = node.GetItems("columns");
+		if (column_names.empty()) {
+			for (auto &column : info.columns) {
+				columns.push_back(&column);
+			}
+		} else {
+			for (auto &name : column_names) {
+				auto column = FindTableColumn(info, name.text);
+				if (!column) {
+					Decline("an INSERT into the unknown column " + name.text);
+				}
+				for (auto previous : columns) {
+					if (previous == column) {
+						Decline("an INSERT into a column twice");
+					}
+				}
+				columns.push_back(column);
+			}
+		}
+		// values for generated columns must be NULL and are not sent, NULL values for columns with a Postgres-side
+		// default are replaced with the default: as by the regular INSERT
+		std::vector<const PgColumnInfo *> target_columns;
+		for (auto column : columns) {
+			if (column->default_kind != 'g') {
+				target_columns.push_back(column);
+			}
+		}
+		std::string result = "INSERT INTO " + target_sql;
+		auto select_statement = node.Get("select_statement");
+		auto select = select_statement ? select_statement->Get("node") : nullptr;
+		bool default_values = IsTrue(node.Get("default_values"));
+		const std::vector<JSONValue> *rows = nullptr;
+		if (default_values) {
+			result += " DEFAULT VALUES";
+		} else {
+			if (!select || select->kind != JSONValue::Kind::OBJECT) {
+				Decline("an INSERT without values");
+			}
+			if (target_columns.empty()) {
+				Decline("an INSERT into generated columns only");
+			}
+			result += " (";
+			for (idx_t i = 0; i < target_columns.size(); i++) {
+				result += (i > 0 ? ", " : "") + pgutil::WriteIdentifier(target_columns[i]->pg_name);
+			}
+			result += ")";
+			rows = InsertedValues(*select);
+		}
+		if (rows) {
+			// every value is converted to the type of its column
+			scopes.emplace_back();
+			std::string values;
+			for (auto &row : *rows) {
+				if (row.items.size() != columns.size()) {
+					Decline("an INSERT with a different number of values and columns");
+				}
+				std::string row_sql;
+				for (idx_t col = 0; col < columns.size(); col++) {
+					auto &value = row.items[col];
+					std::string value_sql;
+					if (columns[col]->default_kind == 'g') {
+						if (!IsNullOrDefault(value)) {
+							// DuckDB reports the error
+							Decline("an INSERT into a generated column");
+						}
+						continue;
+					}
+					if (columns[col]->default_kind == 'd') {
+						auto value_class = value.GetString("class");
+						if (IsNullOrDefault(value)) {
+							value_sql = "DEFAULT";
+						} else if (value_class != "CONSTANT" && value_class != "CAST") {
+							// the value could be NULL, which is replaced with the default
+							Decline("an INSERT of a value that is not constant into a column with a default");
+						} else {
+							value_sql = WriteAssignment(value, *columns[col]);
+						}
+					} else {
+						value_sql = WriteAssignment(value, *columns[col]);
+					}
+					row_sql += (row_sql.empty() ? "" : ", ") + value_sql;
+				}
+				values += (values.empty() ? "(" : ", (") + row_sql + ")";
+			}
+			scopes.pop_back();
+			result += " VALUES " + values;
+		} else if (!default_values) {
+			for (auto column : columns) {
+				if (column->default_kind != 0) {
+					// NULL values would have to be replaced with the Postgres-side default
+					Decline("an INSERT ... SELECT into a column with a default");
+				}
+			}
+			auto select_sql = WriteQueryNode(*select);
+			auto entry = select_columns.find(select);
+			if (select->GetString("type") != "SELECT_NODE" || entry == select_columns.end() || !entry->second.second ||
+			    entry->second.first.size() != columns.size()) {
+				Decline("an INSERT ... SELECT whose column types cannot be determined");
+			}
+			auto &source_columns = entry->second.first;
+			bool requires_casts = false;
+			for (idx_t i = 0; i < columns.size(); i++) {
+				if (!source_columns[i].second.Known()) {
+					Decline("an INSERT ... SELECT whose column types cannot be determined");
+				}
+				requires_casts = requires_casts || source_columns[i].second != PType::FromPg(columns[i]->type) ||
+				                 !NativeColumnType(*columns[i]).empty();
+			}
+			if (!requires_casts) {
+				result += " " + select_sql;
+			} else {
+				// DuckDB casts the inserted values to the column types, Postgres would apply assignment casts
+				std::string select_list;
+				std::string aliases;
+				for (idx_t i = 0; i < columns.size(); i++) {
+					auto name = pgutil::WriteIdentifier("c" + std::to_string(i));
+					select_list +=
+					    (i > 0 ? ", " : "") + WriteAssignmentCast(name, source_columns[i].second, *columns[i]);
+					aliases += (i > 0 ? ", " : "") + name;
+				}
+				result += " SELECT " + select_list + " FROM (" + select_sql + ") AS " +
+				          pgutil::WriteIdentifier("insert_values") + "(" + aliases + ")";
+			}
+		}
+		scopes.back().relations.push_back(target);
+		auto on_conflict = node.Get("on_conflict_info");
+		if (Present(on_conflict)) {
+			result += WriteOnConflict(*on_conflict, target, columns, target_columns, rows);
+		}
+		result += WriteReturning(node, target);
+		scopes.pop_back();
+		return result;
+	}
+
+	std::string WriteOnConflict(const JSONValue &on_conflict, const Relation &target,
+	                            const std::vector<const PgColumnInfo *> &value_columns,
+	                            const std::vector<const PgColumnInfo *> &target_columns,
+	                            const std::vector<JSONValue> *rows) {
+		CheckMembers(on_conflict, {"action_type", "indexed_columns", "set_info", "condition"});
+		auto action = on_conflict.GetString("action_type");
+		if (action.empty() || action == "THROW") {
+			return std::string();
+		}
+		if (action != "NOTHING" && action != "UPDATE" && action != "REPLACE") {
+			Decline("ON CONFLICT " + action);
+		}
+		if (Present(on_conflict.Get("condition"))) {
+			Decline("an ON CONFLICT target with a condition");
+		}
+		auto &info = *target.info;
+		// the conflict target: DuckDB defaults to the primary key, Postgres requires one for DO UPDATE
+		std::vector<const PgColumnInfo *> conflict_columns;
+		for (auto &name : on_conflict.GetItems("indexed_columns")) {
+			auto column = FindTableColumn(info, name.text);
+			if (!column) {
+				Decline("an ON CONFLICT target of an unknown column");
+			}
+			conflict_columns.push_back(column);
+		}
+		if (conflict_columns.empty() && action != "NOTHING") {
+			for (auto &name : info.primary_key) {
+				auto column = FindTableColumn(info, name);
+				if (!column) {
+					Decline("an ON CONFLICT target of an unknown column");
+				}
+				conflict_columns.push_back(column);
+			}
+			if (conflict_columns.empty()) {
+				Decline("ON CONFLICT DO UPDATE without a primary key");
+			}
+		}
+		std::string result = " ON CONFLICT";
+		if (!conflict_columns.empty()) {
+			result += " (";
+			for (idx_t i = 0; i < conflict_columns.size(); i++) {
+				result += (i > 0 ? ", " : "") + pgutil::WriteIdentifier(conflict_columns[i]->pg_name);
+			}
+			result += ")";
+		}
+		if (action == "NOTHING") {
+			return result + " DO NOTHING";
+		}
+		// Postgres fails when a statement updates a row twice, DuckDB does not: only VALUES lists whose conflict
+		// target values are distinct constants are written
+		if (!rows) {
+			Decline("ON CONFLICT DO UPDATE with a query");
+		}
+		std::vector<idx_t> key_indexes;
+		for (auto column : conflict_columns) {
+			bool found = false;
+			for (idx_t i = 0; i < value_columns.size(); i++) {
+				if (value_columns[i] == column) {
+					key_indexes.push_back(i);
+					found = true;
+				}
+			}
+			if (!found) {
+				Decline("an ON CONFLICT target column that is not inserted");
+			}
+		}
+		std::vector<std::vector<Constant>> keys;
+		for (auto &row : *rows) {
+			std::vector<Constant> key;
+			for (auto index : key_indexes) {
+				Constant value;
+				Constant cast;
+				auto &column = *value_columns[index];
+				if (index >= row.items.size() || !TryGetConstant(row.items[index], value) ||
+				    !SupportsColumnType(column.type) || !CastConstant(value, PType::FromPg(column.type), cast)) {
+					Decline("ON CONFLICT DO UPDATE with keys that are not constant");
+				}
+				key.push_back(std::move(cast));
+			}
+			for (auto &other : keys) {
+				bool equal = true;
+				for (idx_t k = 0; k < key.size(); k++) {
+					equal = equal && !key[k].is_null && !other[k].is_null && key[k].text == other[k].text;
+				}
+				if (equal) {
+					Decline("ON CONFLICT DO UPDATE with duplicate keys");
+				}
+			}
+			keys.push_back(std::move(key));
+		}
+		if (action == "REPLACE") {
+			// INSERT OR REPLACE updates the inserted columns that are not part of the conflict target
+			std::string set_clause;
+			for (auto column : target_columns) {
+				bool is_conflict_column = false;
+				for (auto conflict_column : conflict_columns) {
+					is_conflict_column = is_conflict_column || conflict_column == column;
+				}
+				if (is_conflict_column) {
+					continue;
+				}
+				auto name = pgutil::WriteIdentifier(column->pg_name);
+				set_clause += (set_clause.empty() ? "" : ", ") + name + " = \"excluded\"." + name;
+			}
+			if (set_clause.empty()) {
+				return result + " DO NOTHING";
+			}
+			return result + " DO UPDATE SET " + set_clause;
+		}
+		auto set_info = on_conflict.Get("set_info");
+		if (!set_info || set_info->kind != JSONValue::Kind::OBJECT) {
+			Decline("ON CONFLICT DO UPDATE without SET");
+		}
+		CheckMembers(*set_info, {"condition", "columns", "expressions"});
+		// the SET expressions see the existing row, under the name of the table, and the excluded row
+		scopes.emplace_back();
+		scopes.back().relations.push_back(target);
+		Relation excluded;
+		excluded.binding = "excluded";
+		excluded.info = target.info;
+		scopes.back().relations.push_back(excluded);
+		on_conflict_target = &scopes.back().relations[0];
+		on_conflict_scope = scopes.size();
+		result += " DO UPDATE SET " + WriteSetClause(*set_info, info);
+		auto condition = set_info->Get("condition");
+		if (Present(condition)) {
+			result += " WHERE " + WriteExpression(*condition);
+		}
+		on_conflict_target = nullptr;
+		on_conflict_scope = 0;
+		scopes.pop_back();
+		return result;
+	}
+
+	std::string WriteMerge(const JSONValue &node) {
+		CheckMembers(node, {"type", "modifiers", "cte_map", "target", "source", "join_condition", "using_columns",
+		                    "actions", "returning_list"});
+		auto &version = transaction.GetDatabase().GetVersion();
+		if (!version.AtLeast(15)) {
+			Decline("MERGE before Postgres 15");
+		}
+		if (Present(node.Get("returning_list"))) {
+			// what DuckDB returns for each action is not verified against Postgres 17's MERGE ... RETURNING
+			Decline("MERGE ... RETURNING");
+		}
+		auto source = node.Get("source");
+		if (!source || source->kind != JSONValue::Kind::OBJECT) {
+			Decline("MERGE without a source");
+		}
+		scopes.emplace_back();
+		std::string target_sql;
+		auto target = WriteTarget(node.Get("target"), target_sql);
+		auto &info = *target.info;
+		std::string result =
+		    "MERGE INTO " + target_sql + " USING " + WriteTableRef(*source, false, scopes.back().relations) + " ON ";
+		auto join_condition = node.Get("join_condition");
+		auto &using_columns = node.GetItems("using_columns");
+		if (Present(join_condition)) {
+			result += WriteExpression(*join_condition);
+		} else if (!using_columns.empty()) {
+			// Postgres' MERGE has no USING clause
+			auto source_alias = source->GetString("alias");
+			if (source_alias.empty()) {
+				Decline("MERGE USING with a source without alias");
+			}
+			for (idx_t i = 0; i < using_columns.size(); i++) {
+				auto column = FindTableColumn(info, using_columns[i].text);
+				if (!column) {
+					Decline("MERGE USING an unknown column");
+				}
+				result += (i > 0 ? " AND " : "") + pgutil::WriteIdentifier(target.binding) + "." +
+				          pgutil::WriteIdentifier(column->pg_name) + " = " + pgutil::WriteIdentifier(source_alias) +
+				          "." + pgutil::WriteIdentifier(using_columns[i].text);
+			}
+		} else {
+			result += "TRUE";
+		}
+		auto &actions = node.GetItems("actions");
+		if (actions.empty()) {
+			Decline("MERGE without actions");
+		}
+		for (auto &entry : actions) {
+			auto condition_kind = entry.GetString("key");
+			std::string when;
+			if (condition_kind == "WHEN_MATCHED") {
+				when = " WHEN MATCHED";
+			} else if (condition_kind == "WHEN_NOT_MATCHED_BY_TARGET") {
+				when = " WHEN NOT MATCHED";
+			} else if (condition_kind == "WHEN_NOT_MATCHED_BY_SOURCE") {
+				if (!version.AtLeast(17)) {
+					Decline("WHEN NOT MATCHED BY SOURCE before Postgres 17");
+				}
+				when = " WHEN NOT MATCHED BY SOURCE";
+			} else {
+				Decline("the MERGE condition " + condition_kind);
+			}
+			auto value = entry.Get("value");
+			if (!value || value->kind != JSONValue::Kind::ARRAY || value->items.empty()) {
+				Decline("a MERGE condition without actions");
+			}
+			for (auto &action : value->items) {
+				result += when + WriteMergeAction(action, info);
+			}
+		}
+		scopes.pop_back();
+		return result;
+	}
+
+	std::string WriteMergeAction(const JSONValue &action, const PgTableInfo &info) {
+		CheckMembers(action, {"action_type", "condition", "update_info", "insert_columns", "expressions",
+		                      "column_order", "default_values", "exclude_columns"});
+		auto column_order = action.GetString("column_order");
+		if (!column_order.empty() && column_order != "INSERT_BY_POSITION") {
+			Decline("MERGE ... INSERT BY NAME");
+		}
+		std::string result;
+		auto condition = action.Get("condition");
+		if (Present(condition)) {
+			result += " AND " + WriteExpression(*condition);
+		}
+		result += " THEN ";
+		auto type = action.GetString("action_type");
+		if (type == "MERGE_UPDATE") {
+			auto update_info = action.Get("update_info");
+			// UPDATE without SET updates all columns by name in DuckDB
+			if (!update_info || update_info->GetItems("columns").empty()) {
+				Decline("MERGE ... UPDATE without SET");
+			}
+			CheckMembers(*update_info, {"columns", "expressions"});
+			return result + "UPDATE SET " + WriteSetClause(*update_info, info);
+		}
+		if (type == "MERGE_DELETE") {
+			return result + "DELETE";
+		}
+		if (type == "MERGE_DO_NOTHING") {
+			return result + "DO NOTHING";
+		}
+		if (type != "MERGE_INSERT") {
+			Decline("the MERGE action " + type);
+		}
+		if (IsTrue(action.Get("default_values"))) {
+			return result + "INSERT DEFAULT VALUES";
+		}
+		auto &expressions = action.GetItems("expressions");
+		if (expressions.empty()) {
+			// INSERT without values inserts all columns by name in DuckDB
+			Decline("MERGE ... INSERT without values");
+		}
+		std::vector<const PgColumnInfo *> columns;
+		auto &insert_columns = action.GetItems("insert_columns");
+		if (insert_columns.empty()) {
+			for (auto &column : info.columns) {
+				columns.push_back(&column);
+			}
+		} else {
+			for (auto &name : insert_columns) {
+				auto column = FindTableColumn(info, name.text);
+				if (!column) {
+					Decline("MERGE ... INSERT into an unknown column");
+				}
+				columns.push_back(column);
+			}
+		}
+		if (columns.size() != expressions.size()) {
+			Decline("MERGE ... INSERT with a different number of values and columns");
+		}
+		std::string column_list;
+		std::string value_list;
+		for (idx_t i = 0; i < columns.size(); i++) {
+			auto &value = expressions[i];
+			std::string value_sql;
+			if (columns[i]->default_kind == 'g') {
+				if (!IsNullOrDefault(value)) {
+					Decline("MERGE ... INSERT into a generated column");
+				}
+				continue;
+			}
+			if (columns[i]->default_kind == 'd') {
+				auto value_class = value.GetString("class");
+				if (IsNullOrDefault(value)) {
+					value_sql = "DEFAULT";
+				} else if (value_class != "CONSTANT" && value_class != "CAST") {
+					Decline("MERGE ... INSERT of a value that is not constant into a column with a default");
+				} else {
+					value_sql = WriteAssignment(value, *columns[i]);
+				}
+			} else {
+				value_sql = WriteAssignment(value, *columns[i]);
+			}
+			column_list += (column_list.empty() ? "" : ", ") + pgutil::WriteIdentifier(columns[i]->pg_name);
+			value_list += (value_list.empty() ? "" : ", ") + value_sql;
+		}
+		if (column_list.empty()) {
+			return result + "INSERT DEFAULT VALUES";
+		}
+		return result + "INSERT (" + column_list + ") VALUES (" + value_list + ")";
+	}
+
 public:
 	const JSONValue *root = nullptr;
 
@@ -4846,6 +5650,9 @@ private:
 	//! The CTEs visible where the writer is, innermost last
 	std::deque<std::vector<Relation>> cte_scopes;
 	idx_t unnamed_subquery_index = 0;
+	//! ON CONFLICT DO UPDATE: the existing row, which unqualified columns of the scope (1-based) refer to
+	const Relation *on_conflict_target = nullptr;
+	idx_t on_conflict_scope = 0;
 };
 
 //! Whether the query is a plain scan of one table, which the table scan runs with its projection and filters
@@ -4936,6 +5743,22 @@ bool IsTrivialQuery(const JSONValue &node) {
 	return !where || where->kind == JSONValue::Kind::NUL || IsSimpleFilter(*where);
 }
 
+//! Removes the positions in the query text, which do not change what a modification does
+void RemoveQueryLocations(JSONValue &value) {
+	auto &members = value.members;
+	members.erase(std::remove_if(members.begin(), members.end(),
+	                             [](const std::pair<std::string, JSONValue> &member) {
+		                             return member.first == "query_location" || member.first == "query_location_length";
+	                             }),
+	              members.end());
+	for (auto &member : members) {
+		RemoveQueryLocations(member.second);
+	}
+	for (auto &item : value.items) {
+		RemoveQueryLocations(item);
+	}
+}
+
 } // namespace
 
 void PgDatabase::CheckCollation(Context &context) {
@@ -4989,7 +5812,7 @@ void PgDatabase::PushdownRemoteQuery(QueryPushdownInput &input) {
 	auto &context = input.GetContext();
 	auto &factory = context.GetFactory();
 	auto json = input.GetQuery();
-	if (json.empty() || input.GetColumnCount() == 0) {
+	if (json.empty()) {
 		return;
 	}
 	auto debug = [&](const std::string &reason) {
@@ -5005,20 +5828,35 @@ void PgDatabase::PushdownRemoteQuery(QueryPushdownInput &input) {
 	}
 	auto node = JSONValue::Parse(json);
 	auto type = node.GetString("type");
-	if (type != "SELECT_NODE" && type != "SET_OPERATION_NODE") {
-		return;
-	}
-	if (ParallelScansSupported() && IsTrivialQuery(node)) {
-		return;
+	bool modification = type == "INSERT_QUERY_NODE" || type == "UPDATE_QUERY_NODE" || type == "DELETE_QUERY_NODE" ||
+	                    type == "MERGE_QUERY_NODE";
+	if (modification) {
+		if (read_only) {
+			// DuckDB reports that the database is read-only
+			return;
+		}
+		RemoveQueryLocations(node);
+	} else {
+		if (input.GetColumnCount() == 0) {
+			// a query DuckDB cannot bind: it reports the error
+			return;
+		}
+		if (type != "SELECT_NODE" && type != "SET_OPERATION_NODE") {
+			return;
+		}
+		if (ParallelScansSupported() && IsTrivialQuery(node)) {
+			return;
+		}
 	}
 	auto &transaction = input.GetTransaction().Cast<PgTransaction>();
 	std::string sql;
 	bool requires_time_zone;
 	bool requires_iso_date_style;
+	bool has_returning = false;
 	try {
 		PgSQLWriter writer(context, transaction, input, HasBinaryCollation(context));
 		writer.root = &node;
-		sql = writer.WriteQuery(node);
+		sql = modification ? writer.WriteModification(node, has_returning) : writer.WriteQuery(node);
 		requires_time_zone = writer.requires_time_zone;
 		requires_iso_date_style = writer.requires_iso_date_style;
 	} catch (NotPushable &ex) {
@@ -5043,7 +5881,11 @@ void PgDatabase::PushdownRemoteQuery(QueryPushdownInput &input) {
 	if (!preliminary_queries.empty()) {
 		input.AddNamedArgument("preliminary_queries", Value::CreateList(factory, preliminary_queries));
 	}
-	input.AddNamedArgument("modifies_database", Value::Create(factory, false));
+	input.AddNamedArgument("modifies_database", Value::Create(factory, modification));
+	if (modification && !has_returning) {
+		// the number of changed rows, as for DuckDB's own INSERT, UPDATE, DELETE and MERGE
+		input.AddNamedArgument("return_changed_rows", Value::Create(factory, true));
+	}
 }
 
 } // namespace postgres_scanner
