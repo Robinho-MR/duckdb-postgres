@@ -5147,8 +5147,9 @@ private:
 
 	//! The rows of an INSERT ... VALUES, null when the query is something else
 	static const std::vector<JSONValue> *InsertedValues(const JSONValue &select) {
+		auto cte_map = select.Get("cte_map");
 		if (select.GetString("type") != "SELECT_NODE" || Present(select.Get("where_clause")) ||
-		    Present(select.Get("modifiers")) || Present(select.Get("cte_map")) ||
+		    Present(select.Get("modifiers")) || (cte_map && !cte_map->GetItems("map").empty()) ||
 		    Present(select.Get("group_expressions")) || Present(select.Get("having"))) {
 			return nullptr;
 		}
@@ -5158,7 +5159,7 @@ private:
 			return nullptr;
 		}
 		auto from_table = select.Get("from_table");
-		if (!from_table || from_table->GetString("type") != "EXPRESSION_LIST" || Present(from_table->Get("alias"))) {
+		if (!from_table || from_table->GetString("type") != "EXPRESSION_LIST") {
 			return nullptr;
 		}
 		auto values = from_table->Get("values");
@@ -5356,6 +5357,28 @@ private:
 			}
 			conflict_columns.push_back(column);
 		}
+		if (!conflict_columns.empty()) {
+			// DuckDB reports a conflict target that is not a primary key or unique constraint
+			bool is_key = false;
+			for (auto &key : info.unique_keys) {
+				bool same = key.size() == conflict_columns.size();
+				for (auto &name : key) {
+					bool found = false;
+					for (auto column : conflict_columns) {
+						found = found || column->name == name;
+					}
+					same = same && found;
+				}
+				is_key = is_key || same;
+			}
+			if (!is_key) {
+				Decline("an ON CONFLICT target that is not a unique key");
+			}
+		}
+		if (info.unique_keys.empty()) {
+			// DuckDB reports that ON CONFLICT has no key to conflict on
+			Decline("ON CONFLICT on a table without unique keys");
+		}
 		if (conflict_columns.empty() && action != "NOTHING") {
 			for (auto &name : info.primary_key) {
 				auto column = FindTableColumn(info, name);
@@ -5471,10 +5494,6 @@ private:
 		auto &version = transaction.GetDatabase().GetVersion();
 		if (!version.AtLeast(15)) {
 			Decline("MERGE before Postgres 15");
-		}
-		if (Present(node.Get("returning_list"))) {
-			// what DuckDB returns for each action is not verified against Postgres 17's MERGE ... RETURNING
-			Decline("MERGE ... RETURNING");
 		}
 		auto source = node.Get("source");
 		if (!source || source->kind != JSONValue::Kind::OBJECT) {
@@ -5830,6 +5849,10 @@ void PgDatabase::PushdownRemoteQuery(QueryPushdownInput &input) {
 	auto type = node.GetString("type");
 	bool modification = type == "INSERT_QUERY_NODE" || type == "UPDATE_QUERY_NODE" || type == "DELETE_QUERY_NODE" ||
 	                    type == "MERGE_QUERY_NODE";
+	if (type == "MERGE_QUERY_NODE" && !node.GetItems("returning_list").empty()) {
+		// as the original's MERGE into a Postgres table
+		ThrowError(ErrorCode::NOT_IMPLEMENTED, "RETURNING is not implemented for Postgres yet");
+	}
 	if (modification) {
 		if (read_only) {
 			// DuckDB reports that the database is read-only

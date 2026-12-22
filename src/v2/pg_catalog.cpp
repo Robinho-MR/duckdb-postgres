@@ -1098,12 +1098,14 @@ std::vector<PgTableInfo> PgTableSet::ParseTables(Context &context, PgTransaction
 			}
 			if (valid) {
 				info.constraints.push_back((contype == "p" ? "PRIMARY KEY (" : "UNIQUE (") + columns + ")");
-				if (contype == "p") {
-					info.primary_key.clear();
-					for (auto &key : pgutil::Split(conkey.substr(1, conkey.size() - 2), ',')) {
-						info.primary_key.push_back(info.columns[attnum_to_column[std::stoll(key)]].name);
-					}
+				std::vector<std::string> key_columns;
+				for (auto &key : pgutil::Split(conkey.substr(1, conkey.size() - 2), ',')) {
+					key_columns.push_back(info.columns[attnum_to_column[std::stoll(key)]].name);
 				}
+				if (contype == "p") {
+					info.primary_key = key_columns;
+				}
+				info.unique_keys.push_back(std::move(key_columns));
 			}
 			continue;
 		}

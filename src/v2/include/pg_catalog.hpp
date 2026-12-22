@@ -62,6 +62,8 @@ struct PgTableInfo {
 	std::vector<std::string> constraints;
 	//! The (DuckDB) names of the columns of the primary key
 	std::vector<std::string> primary_key;
+	//! The (DuckDB) names of the columns of the primary key and of each unique constraint
+	std::vector<std::vector<std::string>> unique_keys;
 	int64_t pages = 0;
 	bool has_children = false;
 	std::string comment;
