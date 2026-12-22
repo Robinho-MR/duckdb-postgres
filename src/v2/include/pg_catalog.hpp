@@ -14,16 +14,22 @@
 
 #include "dbconnector/pool.hpp"
 
+#include <atomic>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <thread>
 
 namespace postgres_scanner {
 
 class PgDatabase;
 class PgSchema;
 class PgTransaction;
+class PgTableSet;
+struct PgCatalogItem;
 
 enum class PgIsolationLevel { READ_COMMITTED, REPEATABLE_READ, SERIALIZABLE };
 enum class PgTextProtocolMode { AUTO, TEXT, BINARY };
@@ -77,6 +83,10 @@ public:
 	}
 	//! A connection for another thread of a scan: nothing when the pool has no connection to spare
 	bool TryGetConnection(PgPooledConnection &connection);
+	//! The errors of the connections that say a table or a column does not exist
+	const std::shared_ptr<std::atomic<uint64_t>> &GetStaleCatalogErrors() const {
+		return stale_catalog_errors;
+	}
 
 protected:
 	std::unique_ptr<PGConnection> CreateNewConnection() override;
@@ -87,6 +97,7 @@ protected:
 private:
 	const std::string connection_string;
 	const std::string attach_path;
+	const std::shared_ptr<std::atomic<uint64_t>> stale_catalog_errors = std::make_shared<std::atomic<uint64_t>>(0);
 };
 
 //! The rows of a query read in parts, from the connection or from what was buffered of them when the connection of
@@ -150,23 +161,43 @@ public:
 	std::unique_lock<std::recursive_mutex> LockConnection(Context *context, PGConnection *&connection);
 	void ReleaseStream(PgResultStream &stream);
 
-	//! The schemas of the database, read once per transaction
-	const std::vector<std::string> &GetSchemaNames(Context &context);
+	//! Runs queries that read the catalog for a cache that is checked for changes made in Postgres. A transaction that
+	//! has taken its snapshot in an earlier statement (REPEATABLE READ) reads the catalog as it was then, while Postgres
+	//! runs the statements of the transaction with the catalog as it is now: such a transaction reads the catalog on
+	//! another connection, unless it has changed something itself (only its own connection sees that)
+	std::vector<std::unique_ptr<PGResult>> ExecuteCatalogQueries(Context &context, const std::string &queries);
+	//! The transaction has written something in Postgres
+	void SetWritten() {
+		has_written = true;
+	}
+
+	std::vector<std::string> GetSchemaNames(Context &context);
 	PgSchema *GetSchema(Context &context, const std::string &name);
-	//! The table or view, read on first use and kept for the transaction
+	//! The table or view, from the cache of the database
 	VirtualCatalogEntry *GetTable(Context &context, PgSchema &schema, const std::string &name);
 	std::vector<VirtualCatalogEntry *> ListTables(Context &context, PgSchema &schema);
 	//! A view as the table it is read through
 	VirtualCatalogEntry *GetViewTable(Context &context, PgSchema &schema, const std::string &name);
 	std::vector<std::pair<std::string, std::string>> ListIndexes(Context &context, PgSchema &schema);
 	VirtualIndexEntry *GetIndex(Context &context, PgSchema &schema, const std::string &name);
-	const PgType *LookupType(Context &context, const std::string &schema, const std::string &name);
 	std::string GetTemporarySchema(Context &context);
 
-	//! Forgets what was read of the catalog
-	void ClearCache();
-	void ClearSchemaCache(const std::string &schema);
+	//! Forgets the indexes that the transaction has read
+	void ClearIndexCache();
 	VirtualCatalogEntry &Keep(std::unique_ptr<VirtualCatalogEntry> entry);
+	//! Keeps a cached entry alive until the transaction ends
+	PgCatalogItem &ReferenceEntry(const std::shared_ptr<PgCatalogItem> &entry);
+
+	//! Staleness checks compare the cached entries with what a new connection sees in Postgres. A transaction can see
+	//! something else: an older snapshot, or its own changes. It loads an entry (name) or all the entries (empty
+	//! name) of a set only once for a revision marker (signature) that a check has found in Postgres
+	void SetReconciled(PgTableSet &set, const std::string &name, const std::string &signature, idx_t checked_at);
+	//! Whether the transaction has already loaded the entry for this revision marker
+	bool IsReconciled(PgTableSet &set, const std::string &name, const std::string &signature, idx_t checked_at);
+	//! PgStalenessCheck::checked_at of the last check for which IsReconciled has returned true
+	idx_t ReconciledAt(PgTableSet &set, const std::string &name);
+	//! The entry was created, changed or dropped by this transaction: it is not checked until the transaction ends
+	void SetOwnChange(PgTableSet &set, const std::string &name);
 
 	bool IsReadOnly() const {
 		return read_only;
@@ -175,9 +206,12 @@ public:
 	void CheckExecutionWithoutTransaction();
 
 private:
-	void LoadTypes(Context &context);
-	std::vector<PgTableInfo> LoadTables(Context &context, const std::string &schema, const std::string &table);
-	VirtualCatalogEntry &BuildEntry(Context &context, PgSchema &schema, PgTableInfo info, bool as_view_table);
+	//! Whether the catalog queries of the transaction see everything that was committed before the active statement
+	bool SeesCurrentCatalog(Context &context);
+	//! Whether the transaction has written something in Postgres, or that is not known
+	bool HasWritten(Context &context);
+	//! The Postgres transaction begins with the query the context runs
+	void SetStarted(Context *context);
 
 private:
 	PgDatabase &database;
@@ -185,22 +219,138 @@ private:
 	std::recursive_mutex connection_lock;
 	PgPooledConnection connection;
 	bool started = false;
+	//! The DuckDB query that has begun the Postgres transaction
+	idx_t started_query = 0;
+	bool has_written = false;
 	PgResultStream *active_stream = nullptr;
 
 	std::recursive_mutex cache_lock;
-	bool schemas_loaded = false;
-	std::vector<std::string> schema_names;
-	std::map<std::string, PgSchema *> schemas;
-	//! By schema, then by table name
-	std::map<std::string, std::map<std::string, VirtualCatalogEntry *>> tables;
-	std::map<std::string, std::map<std::string, VirtualCatalogEntry *>> view_tables;
-	std::map<std::string, bool> tables_listed;
 	std::map<std::string, std::vector<std::pair<std::string, std::string>>> indexes;
 	std::map<std::string, std::map<std::string, VirtualIndexEntry *>> index_entries;
-	bool types_loaded = false;
-	std::map<std::pair<std::string, std::string>, PgType> custom_types;
 	std::string temporary_schema;
+	//! Destroyed after owned_entries: the index entries refer to the tables
+	std::map<const PgCatalogItem *, std::shared_ptr<PgCatalogItem>> referenced_entries;
 	std::vector<std::unique_ptr<VirtualCatalogEntry>> owned_entries;
+	struct ReconciledEntry {
+		std::string signature;
+		idx_t checked_at = 0;
+	};
+	std::mutex staleness_lock;
+	std::map<std::pair<const PgTableSet *, std::string>, ReconciledEntry> reconciled;
+};
+
+//! How the cached tables of a schema are checked for changes that were made in Postgres by someone else
+enum class PgStalenessMode {
+	//! The entries are never checked once they are loaded
+	NONE,
+	//! Every entry has its own revision marker: a lookup checks (and reloads) only the entry it returns
+	PER_ENTRY,
+	//! The entries have one revision marker (custom staleness query): all of them are reloaded when it changes
+	WHOLE_SET
+};
+
+//! The revision markers that a staleness query has read from Postgres
+struct PgStalenessCheck {
+	//! A DuckDB query number higher than the ones of the statements that have started before the check: the check has
+	//! seen everything that was committed before they started
+	idx_t checked_at = 0;
+	//! Snapshot of the server (pg_current_snapshot) taken right before the markers were read, empty if not available
+	std::string snapshot;
+	//! PER_ENTRY: entry name -> identity and revision marker
+	std::map<std::string, std::string> signatures;
+	//! WHOLE_SET: the result of the staleness query
+	std::string set_signature;
+};
+
+//! A table or a view of Postgres, shared by the transactions that use it
+struct PgCatalogItem {
+	std::shared_ptr<VirtualCatalogEntry> entry;
+	//! A view: the table it is read through
+	std::shared_ptr<VirtualCatalogEntry> view_table;
+};
+
+struct PgCaseInsensitiveLess {
+	bool operator()(const std::string &a, const std::string &b) const;
+};
+
+//! The tables and views of a schema, cached for all the transactions of the database
+class PgTableSet {
+public:
+	PgTableSet(PgSchema &schema, PgDatabase &database);
+
+	PgCatalogItem *GetEntry(Context &context, PgTransaction &transaction, const std::string &name);
+	void Scan(Context &context, PgTransaction &transaction, const std::function<void(PgCatalogItem &)> &callback);
+	//! Loads an entry that the transaction has created or changed, replacing the cached one
+	PgCatalogItem *LoadModifiedEntry(Context &context, PgTransaction &transaction, const std::string &name);
+	//! An entry was dropped by the transaction
+	void DropEntry(Context &context, PgTransaction &transaction, const std::string &name);
+	//! Removes an entry from the cache (without dropping it): it is loaded again when it is looked up. Returns whether
+	//! the entry was cached
+	bool InvalidateEntry(const std::string &name);
+	void ClearEntries();
+
+private:
+	struct EntryStaleness {
+		//! Identity and revision marker of the entry when it was loaded, empty if not known
+		std::string signature;
+		//! Server snapshot taken before the marker was read (or confirmed) the last time
+		std::string snapshot;
+		//! PgStalenessCheck::checked_at of the last check that has confirmed the entry
+		idx_t checked_at = 0;
+	};
+
+	PgStalenessMode StalenessMode(Context &context) const;
+	std::string GetStalenessQuery(Context &context, const std::string &entry_name) const;
+	std::string GetSnapshotQuery(Context &context) const;
+	PgStalenessCheck RunStalenessCheck(Context &context, PgTransaction &transaction, const std::string &entry_name,
+	                                   bool use_transaction_connection, const std::string &extra_query = std::string(),
+	                                   std::unique_ptr<PGResult> *extra_result = nullptr);
+	//! Must be called with load_lock held
+	void LoadEntriesLocked(Context &context, PgTransaction &transaction);
+	//! Must be called with load_lock held
+	void ClearEntriesLocked();
+	//! Returns with entry_lock held
+	std::unique_lock<std::mutex> LoadEntriesForRead(Context &context, PgTransaction &transaction);
+	void TryLoadEntries(Context &context, PgTransaction &transaction);
+	//! Must be called with entry_lock held, entry_name receives the name of the entry in Postgres
+	std::shared_ptr<PgCatalogItem> *FindEntryLocked(const std::string &name, std::string &entry_name);
+	bool InvalidateEntryLocked(const std::string &name);
+	//! Loads one entry from Postgres, replacing the cached one. Must be called with load_lock held
+	PgCatalogItem *ReloadEntry(Context &context, PgTransaction &transaction, const std::string &name);
+	void VerifyEntry(Context &context, PgTransaction &transaction, const std::string &name);
+	void VerifyEntries(Context &context, PgTransaction &transaction);
+	bool SnapshotUnchanged(Context &context, idx_t query_number);
+	void ReloadInvalidatedEntries(Context &context, PgTransaction &transaction);
+	void SetEntryLoaded(Context &context, const std::string &name, const PgStalenessCheck &check);
+	void SetEntryModified(Context &context, PgTransaction &transaction, const std::string &name, bool dropped);
+	//! Remembers the entry for the active statement: it is removed from the cache if the statement fails because a
+	//! table or a column does not exist in Postgres
+	void RecordLookup(Context &context, const std::string &name);
+	//! The query that loads the tables of the schema, or one of them
+	std::string TableInfoQuery(Context &context, const std::string &table) const;
+	std::unique_ptr<PGResult> RunLoadQuery(Context &context, PgTransaction &transaction, const std::string &query);
+	std::vector<PgTableInfo> ParseTables(Context &context, PgTransaction &transaction, PGResult &result);
+	std::shared_ptr<VirtualCatalogEntry> BuildEntry(Context &context, const PgTableInfo &info, bool as_view_table);
+	std::shared_ptr<PgCatalogItem> BuildItem(Context &context, const PgTableInfo &info);
+	//! Must be called with entry_lock held
+	void AddEntryLocked(const std::string &name, std::shared_ptr<PgCatalogItem> item);
+
+private:
+	PgSchema &schema;
+	PgDatabase &database;
+	std::mutex entry_lock;
+	std::mutex load_lock;
+	std::map<std::string, std::shared_ptr<PgCatalogItem>> entries;
+	std::map<std::string, std::string, PgCaseInsensitiveLess> entry_map;
+	std::atomic<bool> is_loaded {false};
+	std::atomic<std::thread::id> loading_thread;
+	//! Entries that were removed from the cache and may still exist in Postgres (protected by entry_lock)
+	std::set<std::string> invalidated_entries;
+	//! Protected by entry_lock
+	std::map<std::string, EntryStaleness> entry_staleness;
+	std::string set_signature;
+	std::string set_snapshot;
+	idx_t set_checked_at = 0;
 };
 
 class PgSchema final : public VirtualSchemaEntry {
@@ -225,9 +375,13 @@ public:
 	void DropIndex(VirtualIndexEntry &index, IndexDropInput &input) override;
 
 	PgDatabase &GetPgDatabase();
+	const std::shared_ptr<PgTableSet> &GetTables() {
+		return tables;
+	}
 
 private:
 	std::string pg_name;
+	std::shared_ptr<PgTableSet> tables;
 };
 
 class PgTable final : public VirtualTableEntry {
@@ -328,8 +482,31 @@ public:
 	//! The database, or the original's error for a database that was detached since the statement was bound
 	static PgDatabase &FindAttached(Context &context, const std::string &database_name);
 
+	//! The schemas of the database, cached for all the transactions
+	std::vector<std::string> GetSchemaNames(Context &context, PgTransaction &transaction);
+	PgSchema *GetSchema(Context &context, PgTransaction &transaction, const std::string &name);
+	//! The schemas are read again when they are used the next time
+	void InvalidateSchemaNames();
+	const PgType *LookupType(Context &context, PgTransaction &transaction, const std::string &schema,
+	                         const std::string &name);
+	//! Forgets what was read of the catalog of Postgres
+	void ClearCache();
+	//! The same for all the attached Postgres databases
+	static void ClearAllCaches();
+
+	//! The number of the query the context runs. Staleness checks compare it with PgStalenessCheck::checked_at
+	idx_t ActiveQuery(Context &context);
+	//! PgStalenessCheck::checked_at for a check that starts now
+	idx_t NextCheckNumber() const;
+	//! Staleness checks: the snapshot of the server that a check has read outside of a transaction, with
+	//! PgStalenessCheck::checked_at of that check. Only the latest one is kept
+	void SetStalenessSnapshot(idx_t checked_at, const std::string &snapshot);
+	//! The snapshot, if it was read after the query with this number has started
+	bool GetStalenessSnapshot(idx_t query_number, std::string &snapshot, idx_t &checked_at);
+
 private:
 	void CheckCollation(Context &context);
+	void LoadTypes(Context &context, PgTransaction &transaction);
 
 private:
 	std::string name;
@@ -349,6 +526,22 @@ private:
 	bool parallel_scans_supported = false;
 	bool binary_collation = false;
 	bool unicode_case_mapping = false;
+
+	std::mutex schema_lock;
+	bool schemas_loaded = false;
+	std::vector<std::string> schema_names;
+	//! The schema objects are kept: DuckDB identifies the entries of a schema by its object
+	std::map<std::string, std::unique_ptr<PgSchema>> schemas;
+	std::recursive_mutex type_lock;
+	bool types_loaded = false;
+	std::map<std::pair<std::string, std::string>, PgType> custom_types;
+	//! The types that were cleared from the cache: the entries that are still in use point to them
+	std::vector<std::map<std::pair<std::string, std::string>, PgType>> retired_types;
+	//! The highest query number seen by a lookup in the database
+	std::atomic<idx_t> highest_query {0};
+	std::mutex staleness_snapshot_lock;
+	std::string staleness_snapshot;
+	idx_t staleness_snapshot_checked_at = 0;
 };
 
 //! The scan function of the tables, built per database

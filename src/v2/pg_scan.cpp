@@ -331,7 +331,7 @@ void PostgresScanInitGlobal(TableFunction::InitGlobalInput &input) {
 		                  ? connection->Query(&context, bind.sql)
 		                  : connection->QueryParams(&context, bind.sql, bind.params, bind.command_only ? 0 : 1);
 		if (bind.clear_catalog_cache && gstate->transaction) {
-			gstate->transaction->ClearCache();
+			gstate->transaction->GetDatabase().ClearCache();
 		}
 		if (bind.command_only) {
 			gstate->command_rows = result->AffectedRows();
@@ -508,7 +508,7 @@ void PostgresScanExec(TableFunction::ExecInput &input) {
 			lstate.chunk.reset();
 			lstate.chunk_row = 0;
 			if (bind.clear_catalog_cache && lstate.transaction) {
-				lstate.transaction->ClearCache();
+				lstate.transaction->GetDatabase().ClearCache();
 			}
 		}
 		bool task_done = false;

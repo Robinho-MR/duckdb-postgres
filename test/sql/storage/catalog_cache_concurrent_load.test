@@ -1,0 +1,66 @@
+# name: test/sql/storage/catalog_cache_concurrent_load.test
+# description: Concurrent lookups of the tables of a schema that is not cached yet load the tables once, and all of them see the tables
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS concurrent_load CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA concurrent_load')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE concurrent_load.t1 (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO concurrent_load.t1 VALUES (42)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+concurrentloop i 0 8
+
+query I
+SELECT i FROM s.concurrent_load.t1
+----
+42
+
+endloop
+
+# the tables of the schema were loaded with one query, the cache is shared by the connections
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%IN (''concurrent_load'')%'
+----
+1
+
+# a later transaction uses the cache as well
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT i FROM s.concurrent_load.t1
+----
+42
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%'
+----
+0
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA concurrent_load CASCADE')

@@ -353,7 +353,7 @@ void ClearCacheExec(TableFunction::ExecInput &input) {
 	if (state.finished) {
 		return;
 	}
-	// the catalog of an attached Postgres database is read per transaction: nothing is kept across statements
+	PgDatabase::ClearAllCaches();
 	state.finished = true;
 }
 

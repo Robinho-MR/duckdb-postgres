@@ -83,6 +83,11 @@ void SetDebugShowQueries(CustomOption::UpdateInput &input) {
 	SetDebugPrintQueries(!input.IsReset() && !value.IsNull() && value.Get<bool>());
 }
 
+//! The settings that change what is read of the catalog of Postgres
+void ClearCacheOnSetting(CustomOption::UpdateInput &) {
+	PgDatabase::ClearAllCaches();
+}
+
 void ValidateQueryMode(CustomOption::UpdateInput &input) {
 	if (input.IsReset()) {
 		return;
@@ -210,15 +215,16 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	          "with non-Postgres systems");
 	AddOption(extension, factory, "pg_use_information_schema_introspection", "BOOLEAN", boolean(false),
 	          "Use SQL-standard information_schema views for ATTACH-time schema discovery instead of pg_catalog.For "
-	          "compatibility with pg protocol compatible databases like spanner, cockroach, redshift, ...");
+	          "compatibility with pg protocol compatible databases like spanner, cockroach, redshift, ...",
+	          ClearCacheOnSetting);
 	AddOption(extension, factory, "pg_staleness_query_enabled", "BOOLEAN", boolean(false),
 	          "Whether or not the table catalog cache checks Postgres for external DDL changes before serving a cache "
 	          "hit, once per statement",
-	          nullptr, true);
+	          ClearCacheOnSetting, true);
 	AddOption(extension, factory, "pg_staleness_query", "VARCHAR", null("VARCHAR"),
 	          "Custom query used in place of the default table staleness query when pg_staleness_query_enabled "
 	          "resolves to true",
-	          nullptr, true);
+	          ClearCacheOnSetting, true);
 	AddOption(extension, factory, "pg_statement_timeout_millis", "UINTEGER", null("UINTEGER"),
 	          "Postgres statement timeout in milliseconds to set on scan connections");
 	AddOption(extension, factory, "pg_idle_in_transaction_timeout_millis", "UINTEGER", null("UINTEGER"),

@@ -95,7 +95,9 @@ bool PgConnectionPool::TryGetConnection(PgPooledConnection &connection) {
 }
 
 std::unique_ptr<PGConnection> PgConnectionPool::CreateNewConnection() {
-	return PGConnection::Open(connection_string, attach_path);
+	auto connection = PGConnection::Open(connection_string, attach_path);
+	connection->SetStaleCatalogErrors(stale_catalog_errors);
+	return connection;
 }
 
 bool PgConnectionPool::CheckConnectionHealthy(PGConnection &conn) {
@@ -332,7 +334,7 @@ std::unique_lock<std::recursive_mutex> PgTransaction::LockConnection(Context *co
 		connection = database.GetPool().Acquire();
 	}
 	if (!started) {
-		started = true;
+		SetStarted(context);
 		connection->Execute(context, database.BeginTransactionQuery());
 	}
 	result = &connection.GetConnection();
@@ -363,7 +365,7 @@ std::unique_ptr<PGResult> PgTransaction::Query(Context *context, const std::stri
 	}
 	if (!started) {
 		// the transaction begins with the first query, in the same round trip
-		started = true;
+		SetStarted(context);
 		return connection->Query(context, database.BeginTransactionQuery() + ";\n" + query);
 	}
 	return connection->Query(context, query);
@@ -379,7 +381,7 @@ std::vector<std::unique_ptr<PGResult>> PgTransaction::ExecuteQueries(Context *co
 		connection = database.GetPool().Acquire();
 	}
 	if (!started) {
-		started = true;
+		SetStarted(context);
 		return connection->ExecuteQueries(context, database.BeginTransactionQuery() + ";\n" + queries);
 	}
 	return connection->ExecuteQueries(context, queries);
@@ -391,53 +393,205 @@ VirtualCatalogEntry &PgTransaction::Keep(std::unique_ptr<VirtualCatalogEntry> en
 	return *owned_entries.back();
 }
 
-void PgTransaction::ClearCache() {
+PgCatalogItem &PgTransaction::ReferenceEntry(const std::shared_ptr<PgCatalogItem> &entry) {
 	std::lock_guard<std::recursive_mutex> guard(cache_lock);
-	// the entries stay alive until the transaction ends: DuckDB may still use them
-	// the schema objects are kept: DuckDB identifies the entries of a schema by its object
-	schemas_loaded = false;
-	schema_names.clear();
-	tables.clear();
-	view_tables.clear();
-	tables_listed.clear();
+	referenced_entries.emplace(entry.get(), entry);
+	return *entry;
+}
+
+void PgTransaction::ClearIndexCache() {
+	std::lock_guard<std::recursive_mutex> guard(cache_lock);
 	indexes.clear();
 	index_entries.clear();
-	types_loaded = false;
-	custom_types.clear();
 }
 
-void PgTransaction::ClearSchemaCache(const std::string &schema) {
-	std::lock_guard<std::recursive_mutex> guard(cache_lock);
-	tables.erase(schema);
-	view_tables.erase(schema);
-	tables_listed.erase(schema);
-	indexes.erase(schema);
-	index_entries.erase(schema);
+void PgTransaction::SetStarted(Context *context) {
+	started = true;
+	started_query = context ? database.ActiveQuery(*context) : 0;
 }
 
-const std::vector<std::string> &PgTransaction::GetSchemaNames(Context &context) {
+bool PgTransaction::SeesCurrentCatalog(Context &context) {
+	std::lock_guard<std::recursive_mutex> guard(connection_lock);
+	if (!started) {
+		// the first query takes the snapshot
+		return true;
+	}
+	if (database.GetIsolationLevel() == PgIsolationLevel::READ_COMMITTED) {
+		// every query has its own snapshot
+		return true;
+	}
+	// the snapshot was taken by the active statement
+	return started_query == database.ActiveQuery(context);
+}
+
+bool PgTransaction::HasWritten(Context &context) {
+	if (has_written) {
+		return true;
+	}
+	if (read_only) {
+		return false;
+	}
+	// a transaction gets its id when it writes something for the first time (also to the catalog)
+	auto &version = database.GetVersion();
+	if (version.type_v != PostgresInstanceType::POSTGRES && version.type_v != PostgresInstanceType::AURORA) {
+		return true;
+	}
+	std::string query;
+	if (version.AtLeast(13)) {
+		query = "SELECT pg_current_xact_id_if_assigned() IS NOT NULL";
+	} else if (version.AtLeast(10)) {
+		query = "SELECT txid_current_if_assigned() IS NOT NULL";
+	} else {
+		return true;
+	}
+	auto result = Query(&context, query);
+	has_written = result->GetBool(0, 0);
+	return has_written;
+}
+
+std::vector<std::unique_ptr<PGResult>> PgTransaction::ExecuteCatalogQueries(Context &context,
+                                                                           const std::string &queries) {
+	if (SeesCurrentCatalog(context) || HasWritten(context)) {
+		return ExecuteQueries(&context, queries);
+	}
+	auto pooled = database.GetPool().Acquire();
+	return pooled->ExecuteQueries(&context, queries);
+}
+
+static constexpr idx_t OWN_CHANGE = std::numeric_limits<idx_t>::max();
+
+void PgTransaction::SetReconciled(PgTableSet &set, const std::string &name, const std::string &signature,
+                                  idx_t checked_at) {
+	std::lock_guard<std::mutex> guard(staleness_lock);
+	auto &entry = reconciled[std::make_pair(&set, name)];
+	if (entry.checked_at == OWN_CHANGE) {
+		return;
+	}
+	entry.signature = signature;
+	entry.checked_at = checked_at;
+}
+
+bool PgTransaction::IsReconciled(PgTableSet &set, const std::string &name, const std::string &signature,
+                                 idx_t checked_at) {
+	std::lock_guard<std::mutex> guard(staleness_lock);
+	auto entry = reconciled.find(std::make_pair(&set, name));
+	if (entry == reconciled.end()) {
+		return false;
+	}
+	if (entry->second.checked_at == OWN_CHANGE) {
+		return true;
+	}
+	if (entry->second.signature != signature) {
+		return false;
+	}
+	entry->second.checked_at = std::max(entry->second.checked_at, checked_at);
+	return true;
+}
+
+idx_t PgTransaction::ReconciledAt(PgTableSet &set, const std::string &name) {
+	std::lock_guard<std::mutex> guard(staleness_lock);
+	auto entry = reconciled.find(std::make_pair(&set, name));
+	return entry == reconciled.end() ? 0 : entry->second.checked_at;
+}
+
+void PgTransaction::SetOwnChange(PgTableSet &set, const std::string &name) {
+	std::lock_guard<std::mutex> guard(staleness_lock);
+	auto &entry = reconciled[std::make_pair(&set, name)];
+	entry.signature.clear();
+	entry.checked_at = OWN_CHANGE;
+}
+
+std::vector<std::string> PgTransaction::GetSchemaNames(Context &context) {
+	return database.GetSchemaNames(context, *this);
+}
+
+PgSchema *PgTransaction::GetSchema(Context &context, const std::string &name) {
+	return database.GetSchema(context, *this, name);
+}
+
+std::string PgTransaction::GetTemporarySchema(Context &context) {
 	std::lock_guard<std::recursive_mutex> guard(cache_lock);
+	if (!temporary_schema.empty()) {
+		return temporary_schema;
+	}
+	const char *query = "SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()";
+	auto result = Query(&context, query);
+	if (result->Count() == 0) {
+		// the temporary schema is created with the first temporary table
+		Execute(&context, "CREATE TEMPORARY TABLE IF NOT EXISTS __internal_temporary_table(i INTEGER)");
+		result = Query(&context, query);
+		database.InvalidateSchemaNames();
+	}
+	if (result->Count() > 0) {
+		temporary_schema = result->GetString(0, 0);
+	}
+	return temporary_schema;
+}
+
+//===--------------------------------------------------------------------===//
+// The cache of the catalog
+//===--------------------------------------------------------------------===//
+idx_t PgDatabase::ActiveQuery(Context &context) {
+	auto id = context.GetQueryId();
+	if (!id) {
+		// not in a query: as a query that starts now
+		return NextCheckNumber();
+	}
+	auto query = *id;
+	auto highest = highest_query.load();
+	while (highest < query && !highest_query.compare_exchange_weak(highest, query)) {
+	}
+	return query;
+}
+
+idx_t PgDatabase::NextCheckNumber() const {
+	// Conservative: the query numbers up to the highest one a lookup has seen were handed out before the check starts.
+	// A statement that started earlier with a higher number is not covered by the check, and is checked again
+	return highest_query.load() + 1;
+}
+
+void PgDatabase::SetStalenessSnapshot(idx_t checked_at, const std::string &snapshot) {
+	std::lock_guard<std::mutex> guard(staleness_snapshot_lock);
+	if (checked_at < staleness_snapshot_checked_at) {
+		return;
+	}
+	staleness_snapshot = snapshot;
+	staleness_snapshot_checked_at = checked_at;
+}
+
+bool PgDatabase::GetStalenessSnapshot(idx_t query_number, std::string &snapshot, idx_t &checked_at) {
+	std::lock_guard<std::mutex> guard(staleness_snapshot_lock);
+	if (staleness_snapshot.empty() || staleness_snapshot_checked_at <= query_number) {
+		// not read yet, or read before the statement has started
+		return false;
+	}
+	snapshot = staleness_snapshot;
+	checked_at = staleness_snapshot_checked_at;
+	return true;
+}
+
+std::vector<std::string> PgDatabase::GetSchemaNames(Context &context, PgTransaction &transaction) {
+	std::lock_guard<std::mutex> guard(schema_lock);
 	if (schemas_loaded) {
 		return schema_names;
 	}
-	auto &filter = database.GetSchemaFilter();
 	std::string query;
 	if (BooleanSetting(context, "pg_use_information_schema_introspection", false)) {
 		// as the original: information_schema.schemata without the system schemas
 		query = "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema', "
 		        "'pg_catalog', 'pg_toast')";
-		if (!filter.empty()) {
-			query += " AND schema_name IN (" + pgutil::WriteLiteralsCommaSeparated(filter) + ")";
+		if (!schema_filter.empty()) {
+			query += " AND schema_name IN (" + pgutil::WriteLiteralsCommaSeparated(schema_filter) + ")";
 		}
 		query += " ORDER BY schema_name";
 	} else {
 		query = "SELECT nspname FROM pg_namespace";
-		if (!filter.empty()) {
-			query += " WHERE nspname IN (" + pgutil::WriteLiteralsCommaSeparated(filter) + ")";
+		if (!schema_filter.empty()) {
+			query += " WHERE nspname IN (" + pgutil::WriteLiteralsCommaSeparated(schema_filter) + ")";
 		}
 		query += " ORDER BY oid";
 	}
-	auto result = Query(&context, query);
+	auto result = transaction.Query(&context, query);
 	schema_names.clear();
 	for (idx_t row = 0; row < result->Count(); row++) {
 		schema_names.push_back(result->GetString(row, 0));
@@ -446,9 +600,8 @@ const std::vector<std::string> &PgTransaction::GetSchemaNames(Context &context) 
 	return schema_names;
 }
 
-PgSchema *PgTransaction::GetSchema(Context &context, const std::string &name) {
-	std::lock_guard<std::recursive_mutex> guard(cache_lock);
-	auto &names = GetSchemaNames(context);
+PgSchema *PgDatabase::GetSchema(Context &context, PgTransaction &transaction, const std::string &name) {
+	auto names = GetSchemaNames(context, transaction);
 	std::string found;
 	for (auto &schema_name : names) {
 		if (schema_name == name) {
@@ -467,37 +620,45 @@ PgSchema *PgTransaction::GetSchema(Context &context, const std::string &name) {
 	if (found.empty()) {
 		return nullptr;
 	}
-	auto entry = schemas.find(found);
-	if (entry != schemas.end()) {
-		return entry->second;
+	std::lock_guard<std::mutex> guard(schema_lock);
+	auto &schema = schemas[found];
+	if (!schema) {
+		schema = std::make_unique<PgSchema>(*this, found);
 	}
-	auto &schema = Keep(std::make_unique<PgSchema>(database, found)).Cast<PgSchema>();
-	schemas[found] = &schema;
-	return &schema;
+	return schema.get();
 }
 
-std::string PgTransaction::GetTemporarySchema(Context &context) {
-	std::lock_guard<std::recursive_mutex> guard(cache_lock);
-	if (!temporary_schema.empty()) {
-		return temporary_schema;
-	}
-	const char *query = "SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()";
-	auto result = Query(&context, query);
-	if (result->Count() == 0) {
-		// the temporary schema is created with the first temporary table
-		Execute(&context, "CREATE TEMPORARY TABLE IF NOT EXISTS __internal_temporary_table(i INTEGER)");
-		result = Query(&context, query);
+void PgDatabase::InvalidateSchemaNames() {
+	std::lock_guard<std::mutex> guard(schema_lock);
+	schemas_loaded = false;
+}
+
+void PgDatabase::ClearCache() {
+	std::vector<std::shared_ptr<PgTableSet>> sets;
+	{
+		std::lock_guard<std::mutex> guard(schema_lock);
 		schemas_loaded = false;
+		for (auto &schema : schemas) {
+			sets.push_back(schema.second->GetTables());
+		}
 	}
-	if (result->Count() > 0) {
-		temporary_schema = result->GetString(0, 0);
+	for (auto &set : sets) {
+		set->ClearEntries();
 	}
-	return temporary_schema;
+	std::lock_guard<std::recursive_mutex> guard(type_lock);
+	// the types of the entries that are still in use stay alive
+	retired_types.push_back(std::move(custom_types));
+	custom_types.clear();
+	types_loaded = false;
 }
 
-//===--------------------------------------------------------------------===//
-// Types
-//===--------------------------------------------------------------------===//
+void PgDatabase::ClearAllCaches() {
+	std::lock_guard<std::mutex> guard(RegistryLock());
+	for (auto database : Registry()) {
+		database->ClearCache();
+	}
+}
+
 namespace {
 
 struct CompositeField {
@@ -507,13 +668,12 @@ struct CompositeField {
 
 } // namespace
 
-void PgTransaction::LoadTypes(Context &context) {
+void PgDatabase::LoadTypes(Context &context, PgTransaction &transaction) {
 	if (types_loaded) {
 		return;
 	}
-	types_loaded = true;
 	auto config = PgTypeConfig::FromContext(context);
-	auto results = ExecuteQueries(&context, R"(
+	auto results = transaction.ExecuteQueries(&context, R"(
 SELECT n.nspname, t.typname, e.enumlabel
 FROM pg_enum e JOIN pg_type t ON e.enumtypid = t.oid JOIN pg_namespace n ON t.typnamespace = n.oid
 ORDER BY n.oid, t.oid, e.enumsortorder;
@@ -530,6 +690,7 @@ ORDER BY n.oid, t.oid, a.attnum;
 	if (results.size() != 2) {
 		ThrowError(ErrorCode::INTERNAL, "Postgres: expected two results for the queries that load the types");
 	}
+	types_loaded = true;
 	auto &enums = *results[0];
 	std::vector<std::string> values;
 	for (idx_t row = 0; row < enums.Count(); row++) {
@@ -580,16 +741,204 @@ ORDER BY n.oid, t.oid, a.attnum;
 	}
 }
 
-const PgType *PgTransaction::LookupType(Context &context, const std::string &schema, const std::string &name) {
-	std::lock_guard<std::recursive_mutex> guard(cache_lock);
-	LoadTypes(context);
+const PgType *PgDatabase::LookupType(Context &context, PgTransaction &transaction, const std::string &schema,
+                                     const std::string &name) {
+	std::lock_guard<std::recursive_mutex> guard(type_lock);
+	LoadTypes(context, transaction);
 	auto entry = custom_types.find({schema, name});
 	return entry == custom_types.end() ? nullptr : &entry->second;
 }
 
-//===--------------------------------------------------------------------===//
-// Tables
-//===--------------------------------------------------------------------===//
+namespace {
+
+//! The tables that the statement running on a connection has looked up: they are removed from the cache when the
+//! statement fails because a table or a column does not exist in Postgres
+struct PgLookupState final : public ContextState {
+	struct Lookup {
+		std::weak_ptr<PgTableSet> set;
+		std::string name;
+		std::shared_ptr<std::atomic<uint64_t>> errors;
+		//! The value of errors at the lookup
+		uint64_t errors_at = 0;
+	};
+
+	std::mutex lock;
+	std::vector<Lookup> lookups;
+
+	void Add(const std::shared_ptr<PgTableSet> &set, const std::string &name,
+	         const std::shared_ptr<std::atomic<uint64_t>> &errors) {
+		std::lock_guard<std::mutex> guard(lock);
+		for (auto &lookup : lookups) {
+			if (lookup.name == name && lookup.set.lock() == set) {
+				return;
+			}
+		}
+		lookups.push_back(Lookup {set, name, errors, errors->load()});
+	}
+
+	void OnQueryEnd(Context &, std::optional<std::string_view> error) override {
+		std::vector<Lookup> ended;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			ended.swap(lookups);
+		}
+		if (!error) {
+			return;
+		}
+		// this must not fail: the statement reports its own error
+		try {
+			for (auto &lookup : ended) {
+				auto set = lookup.set.lock();
+				if (set && lookup.errors->load() != lookup.errors_at) {
+					set->InvalidateEntry(lookup.name);
+				}
+			}
+		} catch (...) {
+		}
+	}
+};
+
+constexpr const char *LOOKUP_STATE_KEY = "postgres_catalog_lookups";
+
+std::string TerminateQuery(std::string query) {
+	while (!query.empty() && (std::isspace(static_cast<unsigned char>(query.back())) || query.back() == ';')) {
+		query.pop_back();
+	}
+	return query + ";\n";
+}
+
+} // namespace
+
+bool PgCaseInsensitiveLess::operator()(const std::string &a, const std::string &b) const {
+	return pgutil::Lower(a) < pgutil::Lower(b);
+}
+
+//! When more entries than this have changed in Postgres, all the entries of the set are loaded again with one query
+//! instead of one query per entry
+static constexpr idx_t MAX_ENTRY_RELOADS = 8;
+
+PgTableSet::PgTableSet(PgSchema &schema, PgDatabase &database) : schema(schema), database(database) {
+}
+
+PgStalenessMode PgTableSet::StalenessMode(Context &context) const {
+	if (!BooleanSetting(context, "pg_staleness_query_enabled", false)) {
+		return PgStalenessMode::NONE;
+	}
+	// the rows of a custom query do not have to be tables
+	auto custom_query = StringSetting(context, "pg_staleness_query");
+	return custom_query && !custom_query->empty() ? PgStalenessMode::WHOLE_SET : PgStalenessMode::PER_ENTRY;
+}
+
+std::string PgTableSet::GetStalenessQuery(Context &context, const std::string &entry_name) const {
+	auto custom_query = StringSetting(context, "pg_staleness_query");
+	if (custom_query && !custom_query->empty()) {
+		if (custom_query->find("${SCHEMA}") == std::string::npos) {
+			ThrowError(ErrorCode::INVALID_INPUT, "pg_staleness_query must contain a ${SCHEMA} placeholder");
+		}
+		return pgutil::Replace(*custom_query, "${SCHEMA}", pgutil::WriteLiteral(schema.GetPgName()));
+	}
+	// The revision marker of a table is made of the xmin of the catalog rows that the table entry is loaded from.
+	// pg_class alone is not enough: e.g. DROP COLUMN and RENAME COLUMN only update pg_attribute
+	std::string query = R"(
+SELECT pg_class.oid, relname, pg_class.xmin::text
+    || ':' || COALESCE((SELECT string_agg(attnum::text || '.' || pg_attribute.xmin::text, ',' ORDER BY attnum)
+        FROM pg_attribute WHERE attrelid = pg_class.oid AND attnum > 0), '')
+    || ':' || COALESCE((SELECT string_agg(pg_constraint.oid::text || '.' || pg_constraint.xmin::text, ','
+        ORDER BY pg_constraint.oid) FROM pg_constraint WHERE conrelid = pg_class.oid AND contype IN ('p', 'u')), '')
+    || ':' || COALESCE((SELECT string_agg(objsubid::text || '.' || pg_description.xmin::text, ',' ORDER BY objsubid)
+        FROM pg_description WHERE objoid = pg_class.oid AND classoid = 'pg_class'::regclass), '')
+FROM pg_class
+JOIN pg_namespace ON relnamespace = pg_namespace.oid
+WHERE relkind IN ('r', 'v', 'm', 'f', 'p') AND pg_namespace.nspname = ${SCHEMA}${CONDITION}
+ORDER BY pg_class.oid;
+)";
+	query = pgutil::Replace(query, "${CONDITION}",
+	                        entry_name.empty() ? std::string() : " AND relname = " + pgutil::WriteLiteral(entry_name));
+	return pgutil::Replace(query, "${SCHEMA}", pgutil::WriteLiteral(schema.GetPgName()));
+}
+
+std::string PgTableSet::GetSnapshotQuery(Context &context) const {
+	if (StalenessMode(context) != PgStalenessMode::PER_ENTRY) {
+		// a custom query can return something that changes without a transaction
+		return std::string();
+	}
+	auto &version = database.GetVersion();
+	if (version.type_v != PostgresInstanceType::POSTGRES && version.type_v != PostgresInstanceType::AURORA) {
+		return std::string();
+	}
+	return version.AtLeast(13) ? "SELECT pg_current_snapshot();\n" : "SELECT txid_current_snapshot();\n";
+}
+
+PgStalenessCheck PgTableSet::RunStalenessCheck(Context &context, PgTransaction &transaction,
+                                               const std::string &entry_name, bool use_transaction_connection,
+                                               const std::string &extra_query,
+                                               std::unique_ptr<PGResult> *extra_result) {
+	auto mode = StalenessMode(context);
+	PgStalenessCheck check;
+	// read before the queries are sent: the check does not cover a statement that starts while it runs
+	check.checked_at = database.NextCheckNumber();
+	// the snapshot is read first: when it is the same in a later check, nothing has changed since this one
+	auto snapshot_query = GetSnapshotQuery(context);
+	auto query = snapshot_query + TerminateQuery(GetStalenessQuery(context, entry_name)) + extra_query;
+	std::vector<std::unique_ptr<PGResult>> results;
+	if (use_transaction_connection) {
+		// what the transaction sees, including its own changes - or the catalog as it is now, when the transaction
+		// has an older snapshot
+		results = transaction.ExecuteCatalogQueries(context, query);
+	} else {
+		// a short-lived pooled connection: it sees what a statement that starts now sees, and the transaction is not
+		// started for the check
+		auto pooled = database.GetPool().Acquire();
+		results = pooled->ExecuteQueries(&context, query);
+	}
+	idx_t result_idx = 0;
+	idx_t expected_results = (snapshot_query.empty() ? 0 : 1) + 1 + (extra_query.empty() ? 0 : 1);
+	if (results.size() != expected_results) {
+		ThrowError(ErrorCode::INVALID_INPUT, "pg_staleness_query must be a single query that returns rows");
+	}
+	if (!snapshot_query.empty()) {
+		auto &snapshot_result = *results[result_idx++];
+		if (snapshot_result.Count() != 1 || snapshot_result.ColumnCount() != 1) {
+			ThrowError(ErrorCode::INTERNAL, "Failed to read the snapshot of the Postgres server");
+		}
+		check.snapshot = snapshot_result.GetString(0, 0);
+	}
+	auto &result = *results[result_idx++];
+	if (result.ColumnCount() < 3) {
+		ThrowError(ErrorCode::INVALID_INPUT,
+		           "pg_staleness_query must return at least 3 columns (identity, name, revision marker), got " +
+		               std::to_string(result.ColumnCount()));
+	}
+	// never empty, an empty signature is one that is not known
+	check.set_signature = "\x02";
+	for (idx_t row = 0; row < result.Count(); row++) {
+		auto value = [&](idx_t column) {
+			return result.IsNull(row, column) ? std::string() : result.GetString(row, column);
+		};
+		if (mode == PgStalenessMode::PER_ENTRY) {
+			std::string signature = value(0);
+			signature += '\0';
+			signature += value(2);
+			check.signatures[value(1)] = std::move(signature);
+			continue;
+		}
+		check.set_signature += value(0);
+		check.set_signature += '\0';
+		check.set_signature += value(1);
+		check.set_signature += '\0';
+		check.set_signature += value(2);
+		check.set_signature += '\x01';
+	}
+	if (extra_result) {
+		*extra_result = std::move(results[result_idx]);
+	}
+	if (!use_transaction_connection && !check.snapshot.empty()) {
+		// the snapshot of a transaction can be older than the statements that run in it
+		database.SetStalenessSnapshot(check.checked_at, check.snapshot);
+	}
+	return check;
+}
+
 static std::string ColumnDefaultExpression(const PostgresVersion &version) {
 	std::string result = "CASE";
 	if (version.AtLeast(12)) {
@@ -602,8 +951,7 @@ static std::string ColumnDefaultExpression(const PostgresVersion &version) {
 	return result;
 }
 
-std::vector<PgTableInfo> PgTransaction::LoadTables(Context &context, const std::string &schema,
-                                                   const std::string &table) {
+std::string PgTableSet::TableInfoQuery(Context &context, const std::string &table) const {
 	bool information_schema = BooleanSetting(context, "pg_use_information_schema_introspection", false);
 	std::string query;
 	if (information_schema) {
@@ -633,7 +981,7 @@ LEFT JOIN pg_description col_desc ON col_desc.objoid = pg_class.oid AND col_desc
 LEFT JOIN pg_description tbl_desc ON tbl_desc.objoid = pg_class.oid AND tbl_desc.objsubid = 0
     AND tbl_desc.classoid = 'pg_class'::regclass
 WHERE attnum > 0 AND NOT attisdropped AND relkind IN ('r', 'v', 'm', 'f', 'p')
-    AND pg_namespace.nspname = ${SCHEMA}${CONDITION}
+    AND pg_namespace.nspname IN (${SCHEMA})${CONDITION}
 UNION ALL
 SELECT relname, relkind, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
     pg_constraint.oid, contype::text, conkey::text
@@ -641,41 +989,57 @@ FROM pg_class
 JOIN pg_namespace ON relnamespace = pg_namespace.oid
 JOIN pg_constraint ON pg_class.oid = pg_constraint.conrelid
 WHERE relkind IN ('r', 'v', 'm', 'f', 'p') AND contype IN ('p', 'u')
-    AND pg_namespace.nspname = ${SCHEMA}${CONDITION}
+    AND pg_namespace.nspname IN (${SCHEMA})${CONDITION}
 ORDER BY 1, 9, 16;
 )";
 		query = pgutil::Replace(query, "${COLUMN_DEFAULT}", ColumnDefaultExpression(database.GetVersion()));
 		query = pgutil::Replace(query, "${CONDITION}",
-		                        table.empty() ? std::string() : " AND relname = " + pgutil::WriteLiteral(table));
+		                        table.empty() ? std::string() : " AND relname=" + pgutil::WriteLiteral(table));
 	}
-	query = pgutil::Replace(query, "${SCHEMA}", pgutil::WriteLiteral(schema));
-	auto result = Query(&context, query);
+	return pgutil::Replace(query, "${SCHEMA}", pgutil::WriteLiteral(schema.GetPgName()));
+}
+
+std::unique_ptr<PGResult> PgTableSet::RunLoadQuery(Context &context, PgTransaction &transaction,
+                                                   const std::string &query) {
+	if (StalenessMode(context) == PgStalenessMode::NONE) {
+		return transaction.Query(&context, query);
+	}
+	// on the connection that reads the markers of the tables
+	auto results = transaction.ExecuteCatalogQueries(context, query);
+	if (results.size() != 1) {
+		ThrowError(ErrorCode::INTERNAL, "Postgres: expected one result for the query that loads tables");
+	}
+	return std::move(results[0]);
+}
+
+std::vector<PgTableInfo> PgTableSet::ParseTables(Context &context, PgTransaction &transaction, PGResult &result) {
+	bool information_schema = BooleanSetting(context, "pg_use_information_schema_introspection", false);
 	auto config = PgTypeConfig::FromContext(context);
 	PgCustomTypeLookup lookup = [&](const std::string &type_schema, const std::string &type_name) {
-		return LookupType(context, type_schema, type_name);
+		return database.LookupType(context, transaction, type_schema, type_name);
 	};
 	std::vector<PgTableInfo> tables;
 	std::map<int64_t, idx_t> attnum_to_column;
-	for (idx_t row = 0; row < result->Count(); row++) {
-		auto table_name = result->GetString(row, 0);
+	for (idx_t row = 0; row < result.Count(); row++) {
+		auto table_name = result.GetString(row, 0);
 		if (tables.empty() || tables.back().name != table_name) {
 			PgTableInfo info;
-			info.schema = schema;
+			info.schema = schema.GetPgName();
 			info.name = table_name;
-			info.is_view = result->GetString(row, 1) == "v";
-			info.pages = result->IsNull(row, 2) ? 0 : result->GetInt64(row, 2);
-			info.has_children = result->IsNull(row, 14) ? information_schema : result->GetBool(row, 14);
-			if (!result->IsNull(row, 12)) {
-				info.comment = result->GetString(row, 12);
+			info.is_view = result.GetString(row, 1) == "v";
+			info.pages = result.IsNull(row, 2) ? 0 : result.GetInt64(row, 2);
+			info.has_children = result.IsNull(row, 14) ? information_schema : result.GetBool(row, 14);
+			if (!result.IsNull(row, 12)) {
+				info.comment = result.GetString(row, 12);
 			}
 			tables.push_back(std::move(info));
 			attnum_to_column.clear();
 		}
 		auto &info = tables.back();
-		if (result->IsNull(row, 3)) {
+		if (result.IsNull(row, 3)) {
 			// a constraint
-			auto contype = result->GetString(row, 16);
-			auto conkey = result->GetString(row, 17);
+			auto contype = result.GetString(row, 16);
+			auto conkey = result.GetString(row, 17);
 			if (conkey.size() < 2 || conkey.front() != '{' || conkey.back() != '}') {
 				continue;
 			}
@@ -695,24 +1059,24 @@ ORDER BY 1, 9, 16;
 			continue;
 		}
 		PgColumnInfo column;
-		column.pg_name = result->GetString(row, 3);
-		column.pg_type_sql = result->GetString(row, 4);
+		column.pg_name = result.GetString(row, 3);
+		column.pg_type_sql = result.GetString(row, 4);
 		PgTypeData type_data;
 		type_data.type_name =
-		    information_schema ? DataTypeToTypeName(result->GetString(row, 5)) : result->GetString(row, 5);
-		type_data.type_modifier = result->GetInt64(row, 6);
-		type_data.array_dimensions = result->GetInt64(row, 7);
-		if (!result->IsNull(row, 10)) {
-			type_data.type_schema = result->GetString(row, 10);
+		    information_schema ? DataTypeToTypeName(result.GetString(row, 5)) : result.GetString(row, 5);
+		type_data.type_modifier = result.GetInt64(row, 6);
+		type_data.array_dimensions = result.GetInt64(row, 7);
+		if (!result.IsNull(row, 10)) {
+			type_data.type_schema = result.GetString(row, 10);
 		}
 		type_data.redshift = database.GetVersion().type_v == PostgresInstanceType::REDSHIFT;
 		column.type = PostgresTypeToDuckDB(config, type_data, lookup);
-		column.not_null = result->GetBool(row, 9);
-		if (!result->IsNull(row, 11)) {
-			column.comment = result->GetString(row, 11);
+		column.not_null = result.GetBool(row, 9);
+		if (!result.IsNull(row, 11)) {
+			column.comment = result.GetString(row, 11);
 		}
-		if (!result->IsNull(row, 13)) {
-			column.default_kind = result->GetString(row, 13) == "g" ? 'g' : 'd';
+		if (!result.IsNull(row, 13)) {
+			column.default_kind = result.GetString(row, 13) == "g" ? 'g' : 'd';
 		}
 		// DuckDB matches column names case-insensitively
 		column.name = column.pg_name;
@@ -729,7 +1093,7 @@ ORDER BY 1, 9, 16;
 			}
 			column.name = column.pg_name + "_" + std::to_string(suffix);
 		}
-		attnum_to_column[result->GetInt64(row, 8)] = info.columns.size();
+		attnum_to_column[result.GetInt64(row, 8)] = info.columns.size();
 		info.columns.push_back(std::move(column));
 	}
 	return tables;
@@ -739,8 +1103,8 @@ static std::string QuotedDuckName(const std::string &catalog, const std::string 
 	return RenderQuotedIdentifier(catalog) + "." + RenderQuotedIdentifier(schema) + "." + RenderQuotedIdentifier(name);
 }
 
-VirtualCatalogEntry &PgTransaction::BuildEntry(Context &context, PgSchema &schema, PgTableInfo table_info,
-                                               bool as_view_table) {
+std::shared_ptr<VirtualCatalogEntry> PgTableSet::BuildEntry(Context &context, const PgTableInfo &table_info,
+                                                            bool as_view_table) {
 	auto &factory = context.GetFactory();
 	if (table_info.is_view && !as_view_table) {
 		VirtualViewInfo info(table_info.name, "SELECT * FROM " + QuotedDuckName(database.GetName(), schema.GetPgName(),
@@ -754,7 +1118,7 @@ VirtualCatalogEntry &PgTransaction::BuildEntry(Context &context, PgSchema &schem
 		if (!table_info.comment.empty()) {
 			info.SetComment(table_info.comment);
 		}
-		return Keep(std::make_unique<VirtualViewEntry>(schema, info));
+		return std::make_shared<VirtualViewEntry>(schema, info);
 	}
 	VirtualTableInfo info(as_view_table ? ViewTableName(table_info.name) : table_info.name);
 	for (idx_t i = 0; i < table_info.columns.size(); i++) {
@@ -782,90 +1146,557 @@ VirtualCatalogEntry &PgTransaction::BuildEntry(Context &context, PgSchema &schem
 		}
 	}
 	info.SetScanFunction(database.GetScanFunction());
-	return Keep(std::make_unique<PgTable>(schema, info, std::move(table_info)));
+	return std::make_shared<PgTable>(schema, info, table_info);
 }
 
-VirtualCatalogEntry *PgTransaction::GetTable(Context &context, PgSchema &schema, const std::string &name) {
-	std::lock_guard<std::recursive_mutex> guard(cache_lock);
-	auto &schema_tables = tables[schema.GetPgName()];
-	auto entry = schema_tables.find(name);
-	if (entry != schema_tables.end()) {
-		return entry->second;
+std::shared_ptr<PgCatalogItem> PgTableSet::BuildItem(Context &context, const PgTableInfo &info) {
+	auto item = std::make_shared<PgCatalogItem>();
+	item->entry = BuildEntry(context, info, false);
+	if (info.is_view) {
+		item->view_table = BuildEntry(context, info, true);
 	}
-	if (tables_listed[schema.GetPgName()]) {
-		// every table was read: a name that differs in case only
-		for (auto &table : schema_tables) {
-			if (table.second && pgutil::CIEquals(table.first, name)) {
-				return table.second;
+	return item;
+}
+
+std::shared_ptr<PgCatalogItem> *PgTableSet::FindEntryLocked(const std::string &name, std::string &entry_name) {
+	entry_name = name;
+	auto entry = entries.find(name);
+	if (entry != entries.end()) {
+		return &entry->second;
+	}
+	auto name_entry = entry_map.find(name);
+	if (name_entry == entry_map.end()) {
+		return nullptr;
+	}
+	entry_name = name_entry->second;
+	entry = entries.find(entry_name);
+	if (entry == entries.end()) {
+		return nullptr;
+	}
+	return &entry->second;
+}
+
+void PgTableSet::AddEntryLocked(const std::string &name, std::shared_ptr<PgCatalogItem> item) {
+	entry_map[name] = name;
+	entries[name] = std::move(item);
+}
+
+void PgTableSet::RecordLookup(Context &context, const std::string &name) {
+	auto &state = context.GetOrCreateState<PgLookupState>(
+	    LOOKUP_STATE_KEY, [](Context &) { return std::unique_ptr<PgLookupState>(new PgLookupState()); });
+	state.Add(schema.GetTables(), name, database.GetPool().GetStaleCatalogErrors());
+}
+
+PgCatalogItem *PgTableSet::GetEntry(Context &context, PgTransaction &transaction, const std::string &name) {
+	// remove the entry from the cache if it was changed in Postgres
+	VerifyEntry(context, transaction, name);
+	std::string entry_name;
+	{
+		auto guard = LoadEntriesForRead(context, transaction);
+		auto entry = FindEntryLocked(name, entry_name);
+		if (entry) {
+			auto &result = transaction.ReferenceEntry(*entry);
+			RecordLookup(context, entry_name);
+			return &result;
+		}
+	}
+	{
+		std::lock_guard<std::mutex> guard(load_lock);
+		// try loading the entry again - maybe there has been a change remotely
+		auto entry = ReloadEntry(context, transaction, entry_name);
+		{
+			std::lock_guard<std::mutex> entry_guard(entry_lock);
+			invalidated_entries.erase(entry_name);
+		}
+		if (entry) {
+			RecordLookup(context, entry_name);
+			return entry;
+		}
+	}
+	if (StalenessMode(context) != PgStalenessMode::PER_ENTRY) {
+		return nullptr;
+	}
+	// Postgres does not have an entry with this name. An entry that was created there since the entries were loaded
+	// can have a name that only differs in case: load the new entries, they are compared case insensitively
+	VerifyEntries(context, transaction);
+	ReloadInvalidatedEntries(context, transaction);
+	auto guard = LoadEntriesForRead(context, transaction);
+	auto entry = FindEntryLocked(name, entry_name);
+	if (!entry) {
+		return nullptr;
+	}
+	auto &result = transaction.ReferenceEntry(*entry);
+	RecordLookup(context, entry_name);
+	return &result;
+}
+
+void PgTableSet::Scan(Context &context, PgTransaction &transaction,
+                      const std::function<void(PgCatalogItem &)> &callback) {
+	// remove the entries that were changed in Postgres from the cache, and load them again
+	VerifyEntries(context, transaction);
+	ReloadInvalidatedEntries(context, transaction);
+	std::vector<std::shared_ptr<PgCatalogItem>> items;
+	{
+		auto guard = LoadEntriesForRead(context, transaction);
+		for (auto &entry : entries) {
+			items.push_back(entry.second);
+		}
+	}
+	for (auto &item : items) {
+		callback(transaction.ReferenceEntry(item));
+	}
+}
+
+void PgTableSet::LoadEntriesLocked(Context &context, PgTransaction &transaction) {
+	loading_thread = std::this_thread::get_id();
+	try {
+		auto mode = StalenessMode(context);
+		PgStalenessCheck check;
+		if (mode != PgStalenessMode::NONE) {
+			// the markers are read before the entries and on the same connection: a change that is made in between
+			// is found by the next check (the marker is then older than the entry, never the other way around)
+			check = RunStalenessCheck(context, transaction, std::string(), /*use_transaction_connection=*/true);
+		}
+		auto result = RunLoadQuery(context, transaction, TableInfoQuery(context, std::string()));
+		auto infos = ParseTables(context, transaction, *result);
+		std::vector<std::shared_ptr<PgCatalogItem>> items;
+		for (auto &info : infos) {
+			items.push_back(BuildItem(context, info));
+		}
+		std::lock_guard<std::mutex> guard(entry_lock);
+		for (idx_t i = 0; i < infos.size(); i++) {
+			AddEntryLocked(infos[i].name, std::move(items[i]));
+		}
+		if (mode != PgStalenessMode::NONE) {
+			entry_staleness.clear();
+			for (auto &signature : check.signatures) {
+				auto &staleness = entry_staleness[signature.first];
+				staleness.signature = signature.second;
+				staleness.snapshot = check.snapshot;
+				staleness.checked_at = check.checked_at;
 			}
+			set_signature = mode == PgStalenessMode::WHOLE_SET ? check.set_signature : std::string();
+			set_snapshot = check.snapshot;
+			set_checked_at = check.checked_at;
+		}
+	} catch (...) {
+		loading_thread = std::thread::id();
+		throw;
+	}
+	is_loaded = true;
+	loading_thread = std::thread::id();
+}
+
+std::unique_lock<std::mutex> PgTableSet::LoadEntriesForRead(Context &context, PgTransaction &transaction) {
+	while (true) {
+		TryLoadEntries(context, transaction);
+		std::unique_lock<std::mutex> guard(entry_lock);
+		// the loading thread may read partially loaded entries
+		if (is_loaded || loading_thread.load() == std::this_thread::get_id()) {
+			return guard;
+		}
+	}
+}
+
+void PgTableSet::TryLoadEntries(Context &context, PgTransaction &transaction) {
+	if (is_loaded) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(load_lock);
+	if (is_loaded) {
+		// loaded by another thread while this one was waiting for the lock
+		return;
+	}
+	LoadEntriesLocked(context, transaction);
+}
+
+bool PgTableSet::SnapshotUnchanged(Context &context, idx_t query_number) {
+	std::string snapshot;
+	idx_t checked_at;
+	if (!database.GetStalenessSnapshot(query_number, snapshot, checked_at)) {
+		// no check has read the snapshot since the statement has started
+		auto snapshot_query = GetSnapshotQuery(context);
+		if (snapshot_query.empty()) {
+			return false;
+		}
+		{
+			std::lock_guard<std::mutex> guard(entry_lock);
+			if (set_snapshot.empty()) {
+				return false;
+			}
+		}
+		checked_at = database.NextCheckNumber();
+		auto pooled = database.GetPool().Acquire();
+		auto result = pooled->Query(&context, snapshot_query);
+		if (result->Count() != 1 || result->ColumnCount() != 1) {
+			ThrowError(ErrorCode::INTERNAL, "Failed to read the snapshot of the Postgres server");
+		}
+		snapshot = result->GetString(0, 0);
+		database.SetStalenessSnapshot(checked_at, snapshot);
+	}
+	std::lock_guard<std::mutex> guard(entry_lock);
+	if (!is_loaded || set_snapshot != snapshot) {
+		return false;
+	}
+	// no transaction that has written something has completed since the last check of the set
+	set_checked_at = std::max(set_checked_at, checked_at);
+	return true;
+}
+
+void PgTableSet::VerifyEntry(Context &context, PgTransaction &transaction, const std::string &name) {
+	auto mode = StalenessMode(context);
+	if (mode == PgStalenessMode::NONE) {
+		return;
+	}
+	if (mode == PgStalenessMode::WHOLE_SET) {
+		VerifyEntries(context, transaction);
+		return;
+	}
+	// the entry is checked once per statement: a check that has started after the statement covers everything that
+	// was committed before the statement
+	idx_t query_number = database.ActiveQuery(context);
+	std::string entry_name;
+	std::string entry_snapshot;
+	{
+		auto guard = LoadEntriesForRead(context, transaction);
+		if (set_checked_at > query_number) {
+			return;
+		}
+		if (!FindEntryLocked(name, entry_name)) {
+			// not cached: the entry is looked up in Postgres
+			return;
+		}
+		auto staleness = entry_staleness.find(entry_name);
+		if (staleness != entry_staleness.end()) {
+			if (staleness->second.checked_at > query_number) {
+				return;
+			}
+			entry_snapshot = staleness->second.snapshot;
+		}
+	}
+	if (transaction.ReconciledAt(*this, entry_name) > query_number) {
+		return;
+	}
+	std::string snapshot;
+	idx_t snapshot_checked_at;
+	if (!entry_snapshot.empty() && database.GetStalenessSnapshot(query_number, snapshot, snapshot_checked_at) &&
+	    snapshot == entry_snapshot) {
+		// another check of this statement has read the snapshot of the server, and it is the one of the last check
+		// of this entry: no transaction that has written something has completed in between
+		std::lock_guard<std::mutex> guard(entry_lock);
+		auto staleness = entry_staleness.find(entry_name);
+		if (staleness != entry_staleness.end() && staleness->second.snapshot == snapshot) {
+			staleness->second.checked_at = std::max(staleness->second.checked_at, snapshot_checked_at);
+			return;
+		}
+	}
+	auto check = RunStalenessCheck(context, transaction, entry_name, /*use_transaction_connection=*/false);
+
+	std::lock_guard<std::mutex> guard(entry_lock);
+	if (!is_loaded) {
+		return;
+	}
+	auto staleness = entry_staleness.find(entry_name);
+	if (staleness != entry_staleness.end() && staleness->second.checked_at >= check.checked_at) {
+		// checked (or loaded again) in the meantime
+		return;
+	}
+	auto current = check.signatures.find(entry_name);
+	std::string current_signature = current == check.signatures.end() ? std::string() : current->second;
+	if (staleness != entry_staleness.end() && !current_signature.empty() &&
+	    staleness->second.signature == current_signature) {
+		staleness->second.checked_at = check.checked_at;
+		staleness->second.snapshot = check.snapshot;
+		return;
+	}
+	if (transaction.IsReconciled(*this, entry_name, current_signature, check.checked_at)) {
+		// the transaction has already loaded the entry for this state of Postgres
+		return;
+	}
+	// changed or dropped in Postgres (or loaded without a marker): the entry is loaded again when it is used
+	InvalidateEntryLocked(entry_name);
+	transaction.SetReconciled(*this, entry_name, current_signature, check.checked_at);
+}
+
+void PgTableSet::VerifyEntries(Context &context, PgTransaction &transaction) {
+	auto mode = StalenessMode(context);
+	if (mode == PgStalenessMode::NONE) {
+		return;
+	}
+	idx_t query_number = database.ActiveQuery(context);
+	{
+		std::lock_guard<std::mutex> guard(entry_lock);
+		if (!is_loaded || set_checked_at > query_number) {
+			// when not loaded: the entries are read from Postgres by the caller
+			return;
+		}
+	}
+	if (transaction.ReconciledAt(*this, std::string()) > query_number) {
+		return;
+	}
+	if (SnapshotUnchanged(context, query_number)) {
+		return;
+	}
+	auto check = RunStalenessCheck(context, transaction, std::string(), /*use_transaction_connection=*/false);
+
+	std::lock_guard<std::mutex> load_guard(load_lock);
+	bool reload = false;
+	// the entries that are not the same in Postgres, with their markers there (empty if they do not exist)
+	std::vector<std::pair<std::string, std::string>> changed;
+	{
+		std::lock_guard<std::mutex> guard(entry_lock);
+		if (!is_loaded || set_checked_at >= check.checked_at) {
+			return;
+		}
+		if (mode == PgStalenessMode::WHOLE_SET) {
+			if (set_signature == check.set_signature) {
+				set_checked_at = check.checked_at;
+				return;
+			}
+			if (transaction.IsReconciled(*this, std::string(), check.set_signature, check.checked_at)) {
+				return;
+			}
+			reload = true;
+		} else {
+			for (auto &entry : entries) {
+				auto &entry_name = entry.first;
+				auto staleness = entry_staleness.find(entry_name);
+				if (staleness != entry_staleness.end() && staleness->second.checked_at >= check.checked_at) {
+					continue;
+				}
+				auto current = check.signatures.find(entry_name);
+				if (current == check.signatures.end()) {
+					// dropped
+					changed.emplace_back(entry_name, std::string());
+				} else if (staleness == entry_staleness.end() || staleness->second.signature != current->second) {
+					changed.emplace_back(entry_name, current->second);
+				} else {
+					staleness->second.checked_at = check.checked_at;
+					staleness->second.snapshot = check.snapshot;
+				}
+			}
+			for (auto &current : check.signatures) {
+				if (entries.find(current.first) != entries.end()) {
+					continue;
+				}
+				auto staleness = entry_staleness.find(current.first);
+				if (staleness != entry_staleness.end() && staleness->second.signature == current.second) {
+					// could not be loaded before and has not changed since (e.g. a table without columns)
+					staleness->second.checked_at = std::max(staleness->second.checked_at, check.checked_at);
+					continue;
+				}
+				// created, or removed from the cache before
+				changed.emplace_back(current.first, current.second);
+			}
+			// without the entries that the transaction has already loaded for this state of Postgres
+			changed.erase(std::remove_if(changed.begin(), changed.end(),
+			                             [&](const std::pair<std::string, std::string> &entry) {
+				                             return transaction.IsReconciled(*this, entry.first, entry.second,
+				                                                             check.checked_at);
+			                             }),
+			              changed.end());
+			if (changed.size() > MAX_ENTRY_RELOADS) {
+				reload = true;
+			} else {
+				// loaded again by ReloadInvalidatedEntries, or when they are looked up
+				for (auto &entry : changed) {
+					InvalidateEntryLocked(entry.first);
+				}
+				set_checked_at = check.checked_at;
+				set_snapshot = check.snapshot;
+			}
+		}
+	}
+	if (reload) {
+		ClearEntriesLocked();
+		LoadEntriesLocked(context, transaction);
+	}
+	if (mode == PgStalenessMode::WHOLE_SET) {
+		transaction.SetReconciled(*this, std::string(), check.set_signature, check.checked_at);
+	}
+	for (auto &entry : changed) {
+		transaction.SetReconciled(*this, entry.first, entry.second, check.checked_at);
+	}
+}
+
+void PgTableSet::ReloadInvalidatedEntries(Context &context, PgTransaction &transaction) {
+	{
+		std::lock_guard<std::mutex> guard(entry_lock);
+		if (!is_loaded || invalidated_entries.empty()) {
+			return;
+		}
+	}
+	std::lock_guard<std::mutex> load_guard(load_lock);
+	std::vector<std::string> names;
+	{
+		std::lock_guard<std::mutex> guard(entry_lock);
+		if (!is_loaded) {
+			return;
+		}
+		for (auto &name : invalidated_entries) {
+			if (entries.find(name) == entries.end()) {
+				names.push_back(name);
+			}
+		}
+		invalidated_entries.clear();
+	}
+	for (idx_t i = 0; i < names.size(); i++) {
+		try {
+			ReloadEntry(context, transaction, names[i]);
+		} catch (...) {
+			// keep the entries that were not loaded
+			std::lock_guard<std::mutex> guard(entry_lock);
+			invalidated_entries.insert(names.begin() + static_cast<std::ptrdiff_t>(i), names.end());
+			throw;
+		}
+	}
+}
+
+PgCatalogItem *PgTableSet::ReloadEntry(Context &context, PgTransaction &transaction, const std::string &name) {
+	auto mode = StalenessMode(context);
+	auto query = TableInfoQuery(context, name);
+	std::vector<PgTableInfo> infos;
+	PgStalenessCheck check;
+	if (mode == PgStalenessMode::PER_ENTRY) {
+		// the marker of the table is read right before the table, in the same round trip
+		std::unique_ptr<PGResult> result;
+		check = RunStalenessCheck(context, transaction, name, /*use_transaction_connection=*/true, query, &result);
+		infos = ParseTables(context, transaction, *result);
+	} else {
+		auto result = RunLoadQuery(context, transaction, query);
+		infos = ParseTables(context, transaction, *result);
+	}
+	{
+		std::lock_guard<std::mutex> guard(entry_lock);
+		entries.erase(name);
+		entry_staleness.erase(name);
+	}
+	if (infos.empty()) {
+		if (check.signatures.find(name) != check.signatures.end()) {
+			// The table exists and cannot be loaded (it has no columns). Its marker is kept, so that the check of
+			// all the tables does not try to load it again until it changes
+			SetEntryLoaded(context, name, check);
 		}
 		return nullptr;
 	}
-	auto infos = LoadTables(context, schema.GetPgName(), name);
-	if (infos.empty()) {
-		// Postgres names are case-sensitive, DuckDB names are not: look for a name that differs in case only
-		std::string match;
-		auto all = LoadTables(context, schema.GetPgName(), std::string());
-		for (auto &info : all) {
-			if (pgutil::CIEquals(info.name, name)) {
-				match = info.name;
-				infos.push_back(std::move(info));
-				break;
-			}
-		}
-		if (infos.empty()) {
-			schema_tables[name] = nullptr;
-			return nullptr;
-		}
+	auto item = BuildItem(context, infos[0]);
+	PgCatalogItem *result;
+	{
+		std::lock_guard<std::mutex> guard(entry_lock);
+		result = &transaction.ReferenceEntry(item);
+		AddEntryLocked(name, std::move(item));
 	}
-	auto table_name = infos[0].name;
-	auto &result = BuildEntry(context, schema, std::move(infos[0]), false);
-	schema_tables[table_name] = &result;
-	schema_tables[name] = &result;
-	return &result;
+	SetEntryLoaded(context, name, check);
+	if (mode == PgStalenessMode::WHOLE_SET) {
+		// the table was created by this transaction, or by someone else: the marker of the set has changed
+		SetEntryModified(context, transaction, name, /*dropped=*/false);
+	}
+	return result;
+}
+
+void PgTableSet::SetEntryLoaded(Context &context, const std::string &name, const PgStalenessCheck &check) {
+	std::lock_guard<std::mutex> guard(entry_lock);
+	invalidated_entries.erase(name);
+	if (StalenessMode(context) != PgStalenessMode::PER_ENTRY) {
+		return;
+	}
+	auto &staleness = entry_staleness[name];
+	auto signature = check.signatures.find(name);
+	// without a marker the entry is loaded again by the next check
+	staleness.signature = signature == check.signatures.end() ? std::string() : signature->second;
+	staleness.snapshot = check.snapshot;
+	staleness.checked_at = check.checked_at;
+}
+
+void PgTableSet::SetEntryModified(Context &context, PgTransaction &transaction, const std::string &name,
+                                  bool dropped) {
+	auto mode = StalenessMode(context);
+	if (mode == PgStalenessMode::WHOLE_SET) {
+		// the marker is read on the connection of the transaction, which sees the change
+		auto check = RunStalenessCheck(context, transaction, std::string(), /*use_transaction_connection=*/true);
+		std::lock_guard<std::mutex> guard(entry_lock);
+		set_signature = check.set_signature;
+		set_checked_at = check.checked_at;
+	}
+	if (mode != PgStalenessMode::NONE) {
+		// the change is not committed yet: a check, which runs on another connection, does not see it. The
+		// transaction uses what it has cached, everyone else loads the entry again
+		transaction.SetOwnChange(*this, mode == PgStalenessMode::WHOLE_SET ? std::string() : name);
+	}
+	std::lock_guard<std::mutex> guard(entry_lock);
+	entry_staleness.erase(name);
+	if (dropped) {
+		invalidated_entries.erase(name);
+	}
+}
+
+PgCatalogItem *PgTableSet::LoadModifiedEntry(Context &context, PgTransaction &transaction, const std::string &name) {
+	transaction.SetWritten();
+	PgCatalogItem *result;
+	{
+		std::lock_guard<std::mutex> guard(load_lock);
+		result = ReloadEntry(context, transaction, name);
+	}
+	SetEntryModified(context, transaction, name, /*dropped=*/false);
+	return result;
+}
+
+void PgTableSet::DropEntry(Context &context, PgTransaction &transaction, const std::string &name) {
+	transaction.SetWritten();
+	{
+		std::lock_guard<std::mutex> guard(entry_lock);
+		entries.erase(name);
+	}
+	SetEntryModified(context, transaction, name, /*dropped=*/true);
+}
+
+bool PgTableSet::InvalidateEntryLocked(const std::string &name) {
+	entry_staleness.erase(name);
+	// Scan loads the entry again
+	invalidated_entries.insert(name);
+	return entries.erase(name) > 0;
+}
+
+bool PgTableSet::InvalidateEntry(const std::string &name) {
+	std::lock_guard<std::mutex> guard(entry_lock);
+	std::string entry_name;
+	FindEntryLocked(name, entry_name);
+	return InvalidateEntryLocked(entry_name);
+}
+
+void PgTableSet::ClearEntries() {
+	std::lock_guard<std::mutex> guard(load_lock);
+	ClearEntriesLocked();
+}
+
+void PgTableSet::ClearEntriesLocked() {
+	std::lock_guard<std::mutex> guard(entry_lock);
+	entry_map.clear();
+	entries.clear();
+	invalidated_entries.clear();
+	entry_staleness.clear();
+	set_signature.clear();
+	set_snapshot.clear();
+	set_checked_at = 0;
+	is_loaded = false;
+}
+
+//===--------------------------------------------------------------------===//
+// The catalog of a transaction
+//===--------------------------------------------------------------------===//
+VirtualCatalogEntry *PgTransaction::GetTable(Context &context, PgSchema &schema, const std::string &name) {
+	auto item = schema.GetTables()->GetEntry(context, *this, name);
+	return item ? item->entry.get() : nullptr;
 }
 
 VirtualCatalogEntry *PgTransaction::GetViewTable(Context &context, PgSchema &schema, const std::string &name) {
-	std::lock_guard<std::recursive_mutex> guard(cache_lock);
-	auto &schema_views = view_tables[schema.GetPgName()];
-	auto entry = schema_views.find(name);
-	if (entry != schema_views.end()) {
-		return entry->second;
-	}
-	auto infos = LoadTables(context, schema.GetPgName(), name);
-	if (infos.empty() || !infos[0].is_view) {
-		schema_views[name] = nullptr;
-		return nullptr;
-	}
-	auto &result = BuildEntry(context, schema, std::move(infos[0]), true);
-	schema_views[name] = &result;
-	return &result;
+	auto item = schema.GetTables()->GetEntry(context, *this, name);
+	return item && item->view_table ? item->view_table.get() : nullptr;
 }
 
 std::vector<VirtualCatalogEntry *> PgTransaction::ListTables(Context &context, PgSchema &schema) {
-	std::lock_guard<std::recursive_mutex> guard(cache_lock);
-	auto &schema_tables = tables[schema.GetPgName()];
 	std::vector<VirtualCatalogEntry *> result;
-	if (!tables_listed[schema.GetPgName()]) {
-		auto infos = LoadTables(context, schema.GetPgName(), std::string());
-		std::map<std::string, VirtualCatalogEntry *> loaded;
-		for (auto &info : infos) {
-			auto existing = schema_tables.find(info.name);
-			if (existing != schema_tables.end() && existing->second) {
-				loaded[info.name] = existing->second;
-				continue;
-			}
-			auto table_name = info.name;
-			loaded[table_name] = &BuildEntry(context, schema, std::move(info), false);
-		}
-		schema_tables = std::move(loaded);
-		tables_listed[schema.GetPgName()] = true;
-	}
-	for (auto &entry : schema_tables) {
-		if (entry.second) {
-			result.push_back(entry.second);
-		}
-	}
+	schema.GetTables()->Scan(context, *this, [&](PgCatalogItem &item) { result.push_back(item.entry.get()); });
 	return result;
 }
 
@@ -921,7 +1752,8 @@ VirtualIndexEntry *PgTransaction::GetIndex(Context &context, PgSchema &schema, c
 //===--------------------------------------------------------------------===//
 // Schema
 //===--------------------------------------------------------------------===//
-PgSchema::PgSchema(PgDatabase &database, const std::string &name) : VirtualSchemaEntry(database, name), pg_name(name) {
+PgSchema::PgSchema(PgDatabase &database, const std::string &name)
+    : VirtualSchemaEntry(database, name), pg_name(name), tables(std::make_shared<PgTableSet>(*this, database)) {
 }
 
 PgDatabase &PgSchema::GetPgDatabase() {
@@ -954,12 +1786,11 @@ static std::string QualifiedPgName(const std::string &schema, const std::string 
 
 static VirtualCatalogEntry &FindCreatedEntry(Context &context, PgTransaction &transaction, PgSchema &schema,
                                              const std::string &name) {
-	transaction.ClearCache();
-	auto entry = transaction.GetTable(context, schema, name);
-	if (!entry) {
+	auto item = schema.GetTables()->LoadModifiedEntry(context, transaction, name);
+	if (!item) {
 		ThrowError(ErrorCode::CATALOG, "Postgres: the entry \"" + name + "\" was created but cannot be read");
 	}
-	return *entry;
+	return *item->entry;
 }
 
 VirtualTableEntry &PgSchema::CreateTable(TableCreateInput &input) {
@@ -1025,7 +1856,11 @@ void PgSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
 		sql += " CASCADE";
 	}
 	transaction.Execute(&input.GetContext(), sql);
-	transaction.ClearCache();
+	tables->DropEntry(input.GetContext(), transaction, pg_table.GetInfo().name);
+	if (input.IsCascade()) {
+		// the views that depend on the table are dropped as well
+		tables->ClearEntries();
+	}
 }
 
 void PgSchema::DropView(VirtualViewEntry &view, ViewDropInput &input) {
@@ -1035,7 +1870,10 @@ void PgSchema::DropView(VirtualViewEntry &view, ViewDropInput &input) {
 		sql += " CASCADE";
 	}
 	transaction.Execute(&input.GetContext(), sql);
-	transaction.ClearCache();
+	tables->DropEntry(input.GetContext(), transaction, std::string(view.GetName()));
+	if (input.IsCascade()) {
+		tables->ClearEntries();
+	}
 }
 
 static std::string PgColumnName(const PgTable &table, const std::string &name) {
@@ -1076,8 +1914,16 @@ void PgSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		ThrowError(ErrorCode::BINDER, "Unsupported ALTER TABLE type - Postgres tables only support RENAME TABLE, "
 		                              "RENAME COLUMN, ADD COLUMN and DROP COLUMN");
 	}
-	transaction.Execute(&input.GetContext(), sql);
-	transaction.ClearCache();
+	auto &context = input.GetContext();
+	transaction.Execute(&context, sql);
+	auto table_name = pg_table.GetInfo().name;
+	if (input.GetKind() == Alteration::RENAME_TABLE) {
+		auto new_name = std::string(input.GetNewName());
+		tables->DropEntry(context, transaction, table_name);
+		tables->LoadModifiedEntry(context, transaction, new_name);
+	} else {
+		tables->LoadModifiedEntry(context, transaction, table_name);
+	}
 }
 
 void PgSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
@@ -1099,7 +1945,7 @@ void PgSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
 	}
 	sql += " IS " + (comment ? pgutil::WriteLiteral(std::string(*comment)) : std::string("NULL"));
 	transaction.Execute(&input.GetContext(), sql);
-	transaction.ClearCache();
+	tables->LoadModifiedEntry(input.GetContext(), transaction, entry_name);
 }
 
 VirtualIndexEntry *PgSchema::FindIndex(IndexFindInput &input) {
@@ -1132,7 +1978,8 @@ VirtualIndexEntry *PgSchema::CreateIndex(VirtualTableEntry &table, IndexCreateIn
 	}
 	sql += ")";
 	transaction.Execute(&input.GetContext(), sql);
-	transaction.ClearCache();
+	transaction.SetWritten();
+	transaction.ClearIndexCache();
 	return nullptr;
 }
 
@@ -1143,7 +1990,8 @@ void PgSchema::DropIndex(VirtualIndexEntry &index, IndexDropInput &input) {
 		sql += " CASCADE";
 	}
 	transaction.Execute(&input.GetContext(), sql);
-	transaction.ClearCache();
+	transaction.SetWritten();
+	transaction.ClearIndexCache();
 }
 
 //===--------------------------------------------------------------------===//
@@ -1991,7 +2839,8 @@ VirtualSchemaEntry &PgDatabase::CreateSchema(SchemaCreateInput &input) {
 	auto &context = input.GetContext();
 	auto schema_name = std::string(input.GetName());
 	transaction.Execute(&context, "CREATE SCHEMA " + pgutil::WriteIdentifier(schema_name));
-	transaction.ClearCache();
+	transaction.SetWritten();
+	InvalidateSchemaNames();
 	auto schema = transaction.GetSchema(context, schema_name);
 	if (!schema) {
 		ThrowError(ErrorCode::CATALOG, "Postgres: the schema \"" + schema_name + "\" was created but cannot be read");
@@ -2006,7 +2855,9 @@ void PgDatabase::DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) 
 		sql += " CASCADE";
 	}
 	transaction.Execute(&input.GetContext(), sql);
-	transaction.ClearCache();
+	transaction.SetWritten();
+	InvalidateSchemaNames();
+	schema.Cast<PgSchema>().GetTables()->ClearEntries();
 }
 
 void PgDatabase::OnDetach(Context &) {

@@ -162,8 +162,16 @@ std::string PGConnection::GetErrorMessage(PGresult *result, PGconn *conn) {
 	return message;
 }
 
+std::string PGConnection::ErrorMessage(PGresult *result) {
+	auto state = result ? PQresultErrorField(result, PG_DIAG_SQLSTATE) : nullptr;
+	if (state && stale_catalog_errors && (std::string(state) == "42P01" || std::string(state) == "42703")) {
+		++*stale_catalog_errors;
+	}
+	return GetErrorMessage(result, connection);
+}
+
 void PGConnection::ThrowResultError(PGresult *result, const std::string &prefix) {
-	auto message = prefix + GetErrorMessage(result, connection);
+	auto message = prefix + ErrorMessage(result);
 	if (result) {
 		PQclear(result);
 	}
@@ -591,7 +599,7 @@ std::unique_ptr<PGResult> PGConnection::TryQuery(Context *context, const std::st
 	auto result = PQExecute(context, query);
 	if (ResultHasError(result)) {
 		if (error) {
-			*error = "Failed to execute query: " + GetErrorMessage(result, connection);
+			*error = "Failed to execute query: " + ErrorMessage(result);
 		}
 		if (sqlstate) {
 			auto state = result ? PQresultErrorField(result, PG_DIAG_SQLSTATE) : nullptr;
@@ -645,7 +653,7 @@ std::vector<std::unique_ptr<PGResult>> PGConnection::ExecuteQueries(Context *con
 		auto result = std::make_unique<PGResult>(res);
 		if (ResultHasError(res)) {
 			if (error_message.empty()) {
-				error_message = "Failed to execute query: " + GetErrorMessage(res, connection);
+				error_message = "Failed to execute query: " + ErrorMessage(res);
 			}
 			continue;
 		}
@@ -763,7 +771,7 @@ std::unique_ptr<PGResult> PGConnection::NextChunk(Context *context) {
 			continue;
 		}
 		stream_active = false;
-		auto message = "Failed to execute query: " + GetErrorMessage(res, connection);
+		auto message = "Failed to execute query: " + ErrorMessage(res);
 		PQclear(res);
 		WaitState state(context);
 		DiscardResults(state);
@@ -815,7 +823,7 @@ bool PGConnection::ReadCopyData(Context *context, char *&buffer, int &length) {
 				break;
 			}
 			if (PQresultStatus(final_result) != PGRES_COMMAND_OK) {
-				auto message = "Failed to fetch header for COPY: " + GetErrorMessage(final_result, conn);
+				auto message = "Failed to fetch header for COPY: " + ErrorMessage(final_result);
 				PQclear(final_result);
 				WaitState discard_state(context);
 				DiscardResults(discard_state);

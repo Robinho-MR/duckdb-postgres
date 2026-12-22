@@ -16,6 +16,7 @@
 
 #include <exception>
 #include <memory>
+#include <atomic>
 #include <mutex>
 
 namespace postgres_scanner {
@@ -82,6 +83,10 @@ public:
 		return connection != nullptr;
 	}
 	PGconn *GetConn();
+	//! Counts the errors of the connection that say a table or a column does not exist (sqlstate 42P01, 42703)
+	void SetStaleCatalogErrors(std::shared_ptr<std::atomic<uint64_t>> counter) {
+		stale_catalog_errors = std::move(counter);
+	}
 
 	//! Runs a query (or several), throws on an error
 	std::unique_ptr<PGResult> Query(Context *context, const std::string &query);
@@ -163,8 +168,11 @@ private:
 	void FlushOutput(Context *context);
 	[[noreturn]] void ThrowCopyError(Context *context);
 	[[noreturn]] void ThrowResultError(PGresult *result, const std::string &prefix);
+	//! GetErrorMessage, counting the errors that a stale catalog cache can cause
+	std::string ErrorMessage(PGresult *result);
 
 private:
+	std::shared_ptr<std::atomic<uint64_t>> stale_catalog_errors;
 	std::mutex connection_lock;
 	PGconn *connection = nullptr;
 	bool stream_active = false;
