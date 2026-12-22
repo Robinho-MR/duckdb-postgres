@@ -2588,6 +2588,10 @@ private:
 		    {"timestamptz", LogicalTypeId::TIMESTAMP_TZ},
 		    {"interval", LogicalTypeId::INTERVAL},
 		    {"uuid", LogicalTypeId::UUID},
+		    {"blob", LogicalTypeId::BLOB},
+		    {"bytea", LogicalTypeId::BLOB},
+		    {"binary", LogicalTypeId::BLOB},
+		    {"varbinary", LogicalTypeId::BLOB},
 		    {"timestamp with time zone", LogicalTypeId::TIMESTAMP_TZ}};
 		if (name == "decimal" || name == "numeric" || name == "dec") {
 			if (modifiers.empty()) {
@@ -2715,6 +2719,35 @@ private:
 		return true;
 	}
 
+	//! The bytes of a BLOB as DuckDB writes it, where \xHH escapes a byte, as hexadecimal digits
+	static std::string BlobTextToHex(const std::string &text) {
+		static const char *DIGITS = "0123456789abcdef";
+		auto hex_value = [](char c) -> int {
+			if (c >= '0' && c <= '9') {
+				return c - '0';
+			}
+			if (c >= 'a' && c <= 'f') {
+				return c - 'a' + 10;
+			}
+			if (c >= 'A' && c <= 'F') {
+				return c - 'A' + 10;
+			}
+			return -1;
+		};
+		std::string result;
+		for (idx_t i = 0; i < text.size(); i++) {
+			auto byte = static_cast<unsigned char>(text[i]);
+			if (text[i] == '\\' && i + 3 < text.size() && (text[i + 1] == 'x' || text[i + 1] == 'X') &&
+			    hex_value(text[i + 2]) >= 0 && hex_value(text[i + 3]) >= 0) {
+				byte = static_cast<unsigned char>(hex_value(text[i + 2]) * 16 + hex_value(text[i + 3]));
+				i += 3;
+			}
+			result += DIGITS[byte >> 4];
+			result += DIGITS[byte & 0xF];
+		}
+		return result;
+	}
+
 	std::string WriteConstant(const Constant &constant) {
 		if (constant.is_null) {
 			if (constant.type.id == LogicalTypeId::SQLNULL) {
@@ -2768,6 +2801,8 @@ private:
 			return "INTERVAL " + pgutil::WriteLiteral(text);
 		case LogicalTypeId::UUID:
 			return "UUID " + pgutil::WriteLiteral(text);
+		case LogicalTypeId::BLOB:
+			return "CAST(" + pgutil::WriteLiteral("\\x" + BlobTextToHex(text)) + " AS BYTEA)";
 		default:
 			Decline("a constant of an unsupported type");
 		}
