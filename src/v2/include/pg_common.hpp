@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,9 @@ enum class ErrorCode : int {
 };
 
 [[noreturn]] void ThrowError(ErrorCode code, const std::string &message);
+//! The error with its extra info, e.g. the SQLSTATE of a Postgres error
+[[noreturn]] void ThrowError(ErrorCode code, const std::string &message,
+                             const std::map<std::string, std::string> &extra_info);
 
 namespace pgutil {
 

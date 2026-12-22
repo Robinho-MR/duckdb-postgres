@@ -282,6 +282,8 @@ public:
 	void Scan(Context &context, PgTransaction &transaction, const std::function<void(PgCatalogItem &)> &callback);
 	//! Loads an entry that the transaction has created or changed, replacing the cached one
 	PgCatalogItem *LoadModifiedEntry(Context &context, PgTransaction &transaction, const std::string &name);
+	//! The transaction has changed or dropped an entry of Postgres without loading it again
+	void EntryModified(Context &context, PgTransaction &transaction, const std::string &name, bool dropped);
 	//! An entry was dropped by the transaction
 	void DropEntry(Context &context, PgTransaction &transaction, const std::string &name);
 	//! Removes an entry from the cache (without dropping it): it is loaded again when it is looked up. Returns whether

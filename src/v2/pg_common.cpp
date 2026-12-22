@@ -10,6 +10,10 @@ void ThrowError(ErrorCode code, const std::string &message) {
 	throw duckdb::cxx::Exception(static_cast<int>(code), message, message);
 }
 
+void ThrowError(ErrorCode code, const std::string &message, const std::map<std::string, std::string> &extra_info) {
+	throw duckdb::cxx::Exception(static_cast<int>(code), message, message, extra_info);
+}
+
 namespace pgutil {
 
 std::string Lower(std::string_view text) {

@@ -1,5 +1,7 @@
 #include "pg_connection.hpp"
 
+#include <map>
+
 #include <openssl/ssl.h>
 
 #include <chrono>
@@ -162,6 +164,17 @@ std::string PGConnection::GetErrorMessage(PGresult *result, PGconn *conn) {
 	return message;
 }
 
+//! The extra info of the error: the SQLSTATE tells errors apart in any language of the server. Absent if the server sent
+//! none, e.g. for connection-level or client-generated errors
+static std::map<std::string, std::string> ErrorInfo(PGresult *result) {
+	std::map<std::string, std::string> info;
+	auto state = result ? PQresultErrorField(result, PG_DIAG_SQLSTATE) : nullptr;
+	if (state) {
+		info["sqlstate"] = state;
+	}
+	return info;
+}
+
 std::string PGConnection::ErrorMessage(PGresult *result) {
 	auto state = result ? PQresultErrorField(result, PG_DIAG_SQLSTATE) : nullptr;
 	if (state && stale_catalog_errors && (std::string(state) == "42P01" || std::string(state) == "42703")) {
@@ -172,10 +185,11 @@ std::string PGConnection::ErrorMessage(PGresult *result) {
 
 void PGConnection::ThrowResultError(PGresult *result, const std::string &prefix) {
 	auto message = prefix + ErrorMessage(result);
+	auto info = ErrorInfo(result);
 	if (result) {
 		PQclear(result);
 	}
-	ThrowError(ErrorCode::INVALID, message);
+	ThrowError(ErrorCode::INVALID, message, info);
 }
 
 static int64_t CurrentTimeMillis() {
@@ -613,9 +627,14 @@ std::unique_ptr<PGResult> PGConnection::TryQuery(Context *context, const std::st
 
 std::unique_ptr<PGResult> PGConnection::Query(Context *context, const std::string &query) {
 	std::string error;
-	auto result = TryQuery(context, query, &error);
+	std::string sqlstate;
+	auto result = TryQuery(context, query, &error, &sqlstate);
 	if (!result) {
-		ThrowError(ErrorCode::INVALID, error);
+		std::map<std::string, std::string> info;
+		if (!sqlstate.empty()) {
+			info["sqlstate"] = sqlstate;
+		}
+		ThrowError(ErrorCode::INVALID, error, info);
 	}
 	return result;
 }
@@ -639,6 +658,7 @@ std::vector<std::unique_ptr<PGResult>> PGConnection::ExecuteQueries(Context *con
 	}
 	std::vector<std::unique_ptr<PGResult>> results;
 	std::string error_message;
+	std::map<std::string, std::string> error_info;
 	while (true) {
 		PGresult *res;
 		try {
@@ -654,6 +674,7 @@ std::vector<std::unique_ptr<PGResult>> PGConnection::ExecuteQueries(Context *con
 		if (ResultHasError(res)) {
 			if (error_message.empty()) {
 				error_message = "Failed to execute query: " + ErrorMessage(res);
+				error_info = ErrorInfo(res);
 			}
 			continue;
 		}
@@ -664,7 +685,7 @@ std::vector<std::unique_ptr<PGResult>> PGConnection::ExecuteQueries(Context *con
 	}
 	LogQuery(context, queries, start_time);
 	if (!error_message.empty()) {
-		ThrowError(ErrorCode::INVALID, error_message);
+		ThrowError(ErrorCode::INVALID, error_message, error_info);
 	}
 	return results;
 }
@@ -772,10 +793,11 @@ std::unique_ptr<PGResult> PGConnection::NextChunk(Context *context) {
 		}
 		stream_active = false;
 		auto message = "Failed to execute query: " + ErrorMessage(res);
+		auto info = ErrorInfo(res);
 		PQclear(res);
 		WaitState state(context);
 		DiscardResults(state);
-		ThrowError(ErrorCode::INVALID, message);
+		ThrowError(ErrorCode::INVALID, message, info);
 	}
 }
 
@@ -824,10 +846,11 @@ bool PGConnection::ReadCopyData(Context *context, char *&buffer, int &length) {
 			}
 			if (PQresultStatus(final_result) != PGRES_COMMAND_OK) {
 				auto message = "Failed to fetch header for COPY: " + ErrorMessage(final_result);
+				auto info = ErrorInfo(final_result);
 				PQclear(final_result);
 				WaitState discard_state(context);
 				DiscardResults(discard_state);
-				ThrowError(ErrorCode::IO, message);
+				ThrowError(ErrorCode::IO, message, info);
 			}
 			PQclear(final_result);
 		}

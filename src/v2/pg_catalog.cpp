@@ -1643,6 +1643,12 @@ PgCatalogItem *PgTableSet::LoadModifiedEntry(Context &context, PgTransaction &tr
 	return result;
 }
 
+void PgTableSet::EntryModified(Context &context, PgTransaction &transaction, const std::string &name,
+                               bool dropped) {
+	transaction.SetWritten();
+	SetEntryModified(context, transaction, name, dropped);
+}
+
 void PgTableSet::DropEntry(Context &context, PgTransaction &transaction, const std::string &name) {
 	transaction.SetWritten();
 	{
@@ -1859,8 +1865,8 @@ void PgSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
 	}
 	transaction.Execute(&input.GetContext(), sql);
 	tables->DropEntry(input.GetContext(), transaction, pg_table.GetInfo().name);
-	if (input.IsCascade()) {
-		// the views that depend on the table are dropped as well
+	if (input.IsCascade() || pg_table.GetInfo().has_children) {
+		// the views that depend on the table, the partitions and inheritance children are dropped with it
 		tables->ClearEntries();
 	}
 }
@@ -1919,12 +1925,11 @@ void PgSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	auto &context = input.GetContext();
 	transaction.Execute(&context, sql);
 	auto table_name = pg_table.GetInfo().name;
+	// as the original: all the tables are loaded again, the partitions and inheritance children change with the table
+	tables->ClearEntries();
+	tables->EntryModified(context, transaction, table_name, input.GetKind() == Alteration::RENAME_TABLE);
 	if (input.GetKind() == Alteration::RENAME_TABLE) {
-		auto new_name = std::string(input.GetNewName());
-		tables->DropEntry(context, transaction, table_name);
-		tables->LoadModifiedEntry(context, transaction, new_name);
-	} else {
-		tables->LoadModifiedEntry(context, transaction, table_name);
+		tables->EntryModified(context, transaction, std::string(input.GetNewName()), false);
 	}
 }
 
