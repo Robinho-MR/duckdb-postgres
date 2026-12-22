@@ -789,6 +789,8 @@ struct PgLookupState final : public ContextState {
 		try {
 			for (auto &lookup : ended) {
 				auto set = lookup.set.lock();
+				// the count is the one of the pool: an error of another connection also removes the entry, which is
+				// loaded again once more than needed
 				if (set && lookup.errors->load() != lookup.errors_at) {
 					set->InvalidateEntry(lookup.name);
 				}
