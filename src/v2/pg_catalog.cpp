@@ -2191,7 +2191,9 @@ bool CopyRequiresText(const PgType &type) {
 	}
 	case LogicalTypeId::STRUCT:
 		for (auto &child : type.children) {
-			if (child.id == LogicalTypeId::ENUM || CopyRequiresText(child)) {
+			// a binary record names the type of each field, which is not known for arrays and records
+			if (child.id == LogicalTypeId::ENUM || child.id == LogicalTypeId::LIST ||
+			    child.id == LogicalTypeId::STRUCT || CopyRequiresText(child)) {
 				return true;
 			}
 		}

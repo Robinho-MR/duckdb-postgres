@@ -2653,8 +2653,8 @@ private:
 		bool system_function = false;
 		if (qualified) {
 			auto &path = qualified->GetItems("path");
-			system_function = path.size() == 3 && pgutil::Lower(path[0].text) == "system" &&
-			                  pgutil::Lower(path[1].text) == "main";
+			system_function =
+			    path.size() == 3 && pgutil::Lower(path[0].text) == "system" && pgutil::Lower(path[1].text) == "main";
 		}
 		bool qualified_function =
 		    !expr.GetString("schema").empty() || (qualified && qualified->GetItems("path").size() > 1);
@@ -3287,6 +3287,11 @@ private:
 			return "*";
 		}
 		if (expression_class == "FUNCTION") {
+			// the binder folds interval constants into system.main functions
+			Constant constant;
+			if (TryGetIntervalConstant(expr, constant)) {
+				return WriteConstant(constant);
+			}
 			return WriteFunction(expr);
 		}
 		if (expression_class == "COMPARISON") {
