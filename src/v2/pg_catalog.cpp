@@ -308,9 +308,10 @@ void PgTransaction::Rollback(Context &context) {
 			try {
 				connection->QueryNoInterrupt(&context, "ROLLBACK");
 			} catch (...) {
-				// as the original: the connection goes back to the pool, whose reset reconnects it
+				// the connection goes back to the pool, whose reset reconnects it; the error is reported, as the
+				// original does
 				connection = PgPooledConnection();
-				return;
+				throw;
 			}
 		}
 	}
@@ -2627,23 +2628,36 @@ std::vector<std::string> ExtractSchemas(const Value &value) {
 }
 
 //! The number of code points of a valid UTF-8 string, or -1
-int64_t Utf8Length(const std::string &text) {
-	int64_t length = 0;
+//! Whether a code point takes two columns in a terminal: East Asian wide and fullwidth characters and emoji
+bool IsWideCodepoint(uint32_t cp) {
+	return (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0x303E) || (cp >= 0x3041 && cp <= 0x33FF) ||
+	       (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xA000 && cp <= 0xA4CF) ||
+	       (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE4F) ||
+	       (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1F64F) ||
+	       (cp >= 0x1F900 && cp <= 0x1F9FF) || (cp >= 0x20000 && cp <= 0x3FFFD);
+}
+
+//! The number of terminal columns the text takes, or -1 when it is not valid UTF-8
+int64_t Utf8RenderWidth(const std::string &text) {
+	int64_t width = 0;
 	for (idx_t i = 0; i < text.size();) {
 		auto c = static_cast<unsigned char>(text[i]);
 		idx_t size = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
 		if (size == 0 || i + size > text.size()) {
 			return -1;
 		}
+		uint32_t cp = size == 1 ? c : size == 2 ? (c & 0x1F) : size == 3 ? (c & 0x0F) : (c & 0x07);
 		for (idx_t k = 1; k < size; k++) {
-			if ((static_cast<unsigned char>(text[i + k]) >> 6) != 0x2) {
+			auto next = static_cast<unsigned char>(text[i + k]);
+			if ((next >> 6) != 0x2) {
 				return -1;
 			}
+			cp = (cp << 6) | (next & 0x3F);
 		}
 		i += size;
-		length++;
+		width += IsWideCodepoint(cp) ? 2 : 1;
 	}
-	return length;
+	return width;
 }
 
 void CheckConnectDisplay(const Value &value) {
@@ -2651,7 +2665,7 @@ void CheckConnectDisplay(const Value &value) {
 		ThrowError(ErrorCode::BINDER, "Value for \"CONNECT_DISPLAY\" option must not be null");
 	}
 	auto display = value.ToText();
-	auto width = Utf8Length(display);
+	auto width = Utf8RenderWidth(display);
 	if (width < 0) {
 		ThrowError(ErrorCode::BINDER, "Value for \"CONNECT_DISPLAY\" option must be valid UTF-8");
 	}
