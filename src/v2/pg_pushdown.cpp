@@ -5923,6 +5923,11 @@ void PgDatabase::PushdownRemoteQuery(QueryPushdownInput &input) {
 		}
 	}
 	auto &transaction = input.GetTransaction().Cast<PgTransaction>();
+	auto query_id = context.GetQueryId();
+	if (!modification && query_id && transaction.declined_modification_query == query_id) {
+		debug("a query of a modification that runs in DuckDB");
+		return;
+	}
 	std::string sql;
 	bool requires_time_zone;
 	bool requires_iso_date_style;
@@ -5935,6 +5940,9 @@ void PgDatabase::PushdownRemoteQuery(QueryPushdownInput &input) {
 		requires_iso_date_style = writer.requires_iso_date_style;
 	} catch (NotPushable &ex) {
 		debug(ex.reason);
+		if (modification) {
+			transaction.declined_modification_query = query_id;
+		}
 		return;
 	}
 	std::vector<Value> preliminary_queries;

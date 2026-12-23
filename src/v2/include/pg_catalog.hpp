@@ -157,6 +157,8 @@ public:
 	PgDatabase &GetDatabase() {
 		return database;
 	}
+	//! The query whose modification was left to DuckDB: its queries run locally too, as in the original
+	std::optional<idx_t> declined_modification_query;
 	//! The connection of the transaction, in the transaction (begun first) and not used by a scan
 	PGConnection &GetConnection(Context *context);
 	//! Runs a query in the transaction
