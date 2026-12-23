@@ -2865,6 +2865,55 @@ private:
 		return PType::Decimal(uint8_t(width), uint8_t(max_scale));
 	}
 
+	//! The DECIMAL of DuckDB's DECIMAL multiplication: the widths and the scales add up. Unknown when DuckDB would
+	//! clamp the width beyond 18 digits or the result does not fit 38
+	static PType DecimalMultiplyType(const PType &a, const PType &b) {
+		if (a.id != LogicalTypeId::DECIMAL && b.id != LogicalTypeId::DECIMAL) {
+			return PType();
+		}
+		uint32_t width = 0;
+		uint32_t scale = 0;
+		uint32_t max_width = 0;
+		for (auto type : {&a, &b}) {
+			uint32_t type_width;
+			uint32_t type_scale = 0;
+			switch (type->id) {
+			case LogicalTypeId::DECIMAL:
+				type_width = type->width;
+				type_scale = type->scale;
+				break;
+			case LogicalTypeId::TINYINT:
+				type_width = 3;
+				break;
+			case LogicalTypeId::SMALLINT:
+				type_width = 5;
+				break;
+			case LogicalTypeId::INTEGER:
+				type_width = 10;
+				break;
+			case LogicalTypeId::BIGINT:
+				type_width = 19;
+				break;
+			default:
+				return PType();
+			}
+			if (type_width == 0 || type_scale > type_width) {
+				return PType();
+			}
+			width += type_width;
+			scale += type_scale;
+			max_width = std::max(max_width, type_width);
+		}
+		if (width > 18 && max_width <= 18 && scale < 18) {
+			// DuckDB keeps the result in 64 bits and checks it for overflow, as the cast to NUMERIC(18, s) does
+			width = 18;
+		}
+		if (width > 38 || scale > width) {
+			return PType();
+		}
+		return PType::Decimal(uint8_t(width), uint8_t(scale));
+	}
+
 	static PType CommonNumericType(const PType &a, const PType &b) {
 		if (IsIntegerType(a) && IsIntegerType(b) && IntegerRank(a.id) > 0 && IntegerRank(b.id) > 0) {
 			return IntegerRank(a.id) >= IntegerRank(b.id) ? a : b;
@@ -3067,6 +3116,12 @@ private:
 				}
 				if (name == "+" || name == "-") {
 					auto decimal_type = DecimalAddSubtractType(arg_type(0), arg_type(1));
+					if (decimal_type.Known()) {
+						return decimal_type;
+					}
+				}
+				if (name == "*") {
+					auto decimal_type = DecimalMultiplyType(arg_type(0), arg_type(1));
 					if (decimal_type.Known()) {
 						return decimal_type;
 					}
