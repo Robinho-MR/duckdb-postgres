@@ -2820,6 +2820,51 @@ private:
 	//===--------------------------------------------------------------------===//
 	// Types of expressions
 	//===--------------------------------------------------------------------===//
+	//! The DECIMAL of DuckDB's DECIMAL addition or subtraction, when it fits 38 digits (any width limit allows that)
+	static PType DecimalAddSubtractType(const PType &a, const PType &b) {
+		if (a.id != LogicalTypeId::DECIMAL && b.id != LogicalTypeId::DECIMAL) {
+			return PType();
+		}
+		uint32_t max_width = 0;
+		uint32_t max_scale = 0;
+		uint32_t max_width_over_scale = 0;
+		for (auto type : {&a, &b}) {
+			uint32_t width;
+			uint32_t scale = 0;
+			switch (type->id) {
+			case LogicalTypeId::DECIMAL:
+				width = type->width;
+				scale = type->scale;
+				break;
+			case LogicalTypeId::TINYINT:
+				width = 3;
+				break;
+			case LogicalTypeId::SMALLINT:
+				width = 5;
+				break;
+			case LogicalTypeId::INTEGER:
+				width = 10;
+				break;
+			case LogicalTypeId::BIGINT:
+				width = 19;
+				break;
+			default:
+				return PType();
+			}
+			if (width == 0 || scale > width) {
+				return PType();
+			}
+			max_width = std::max(max_width, width);
+			max_scale = std::max(max_scale, scale);
+			max_width_over_scale = std::max(max_width_over_scale, width - scale);
+		}
+		auto width = std::max(max_scale + max_width_over_scale, max_width) + 1;
+		if (width > 38) {
+			return PType();
+		}
+		return PType::Decimal(uint8_t(width), uint8_t(max_scale));
+	}
+
 	static PType CommonNumericType(const PType &a, const PType &b) {
 		if (IsIntegerType(a) && IsIntegerType(b) && IntegerRank(a.id) > 0 && IntegerRank(b.id) > 0) {
 			return IntegerRank(a.id) >= IntegerRank(b.id) ? a : b;
@@ -3019,6 +3064,12 @@ private:
 				auto date_type = DateArithmeticType(name, arg_type(0), arg_type(1));
 				if (date_type.Known()) {
 					return date_type;
+				}
+				if (name == "+" || name == "-") {
+					auto decimal_type = DecimalAddSubtractType(arg_type(0), arg_type(1));
+					if (decimal_type.Known()) {
+						return decimal_type;
+					}
 				}
 				return CommonNumericType(arg_type(0), arg_type(1));
 			}
