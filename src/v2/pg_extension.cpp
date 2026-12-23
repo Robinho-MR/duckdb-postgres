@@ -66,16 +66,49 @@ void CreatePostgresSecret(SecretFunction::CreateInput &input) {
 }
 
 void AddOption(Extension &extension, Factory &factory, const char *name, const char *type, const Value &value,
-               const char *description, CustomOption::UpdateCallback update = nullptr, bool global = false) {
+               const char *description, CustomOption::UpdateCallback update = nullptr, bool global = false,
+               bool global_only = false) {
 	auto option = CustomOption::Create(factory);
 	option.SetName(name).SetType(factory.ParseType(type)).SetDefaultValue(value).SetDescription(description);
-	if (global) {
+	if (global || global_only) {
 		option.SetDefaultScope(SettingScope::GLOBAL);
+	}
+	if (global_only) {
+		option.SetSupportsScope(SettingScope::SESSION, false);
 	}
 	if (update) {
 		option.SetUpdateCallback(update);
 	}
 	extension.Register(option);
+}
+
+uint64_t DefaultPoolSize() {
+	auto threads = static_cast<uint64_t>(std::thread::hardware_concurrency() * 3 / 2);
+	return std::min<uint64_t>(std::max<uint64_t>(threads, 4), 32);
+}
+
+//! The deprecated pg_connection_limit: applies to the attached pools and is mirrored into pg_pool_max_connections, as
+//! in the original
+void SetConnectionLimit(Context &context, SettingScope scope, uint64_t limit) {
+	for (auto database : PgDatabase::ListAttached(context)) {
+		database->GetPool().SetMaxConnections(limit);
+	}
+	context.GetConfig().SetOption("pg_pool_max_connections", Value::Create(context.GetFactory(), limit), scope);
+}
+
+void UpdateConnectionLimit(CustomOption::UpdateInput &input) {
+	auto value = input.GetValue();
+	SetConnectionLimit(input.GetContext(), input.GetScope(),
+	                   value.IsNull() ? DefaultPoolSize() : value.Get<uint64_t>());
+}
+
+//! The deprecated pg_connection_cache: disabling it sets the connection limit to 0
+void UpdateConnectionCache(CustomOption::UpdateInput &input) {
+	auto value = input.GetValue();
+	bool enabled = value.IsNull() || value.Get<bool>();
+	uint64_t limit = enabled ? DefaultPoolSize() : 0;
+	auto &context = input.GetContext();
+	context.GetConfig().SetOption("pg_connection_limit", Value::Create(context.GetFactory(), limit), input.GetScope());
 }
 
 void SetDebugShowQueries(CustomOption::UpdateInput &input) {
@@ -135,11 +168,6 @@ void ValidatePoolAcquireMode(CustomOption::UpdateInput &input) {
 	}
 }
 
-uint64_t DefaultPoolSize() {
-	auto threads = static_cast<uint64_t>(std::thread::hardware_concurrency() * 3 / 2);
-	return std::min<uint64_t>(std::max<uint64_t>(threads, 4), 32);
-}
-
 } // namespace
 
 DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
@@ -190,7 +218,8 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	          "The amount of pages per task");
 	AddOption(extension, factory, "pg_connection_limit", "UBIGINT", u64(DefaultPoolSize()),
 	          "The maximum amount of concurrent Postgres connections. This option is deprecated, instead use \"SET "
-	          "pg_pool_max_connections = 42\"");
+	          "pg_pool_max_connections = 42\"",
+	          UpdateConnectionLimit, true, true);
 	AddOption(extension, factory, "pg_array_as_varchar", "BOOLEAN", boolean(false),
 	          "Read Postgres arrays as varchar - enables reading mixed dimensional arrays");
 	AddOption(extension, factory, "pg_numeric_as_varchar", "BOOLEAN", boolean(false),
@@ -199,7 +228,8 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	          "Read Postgres numeric NaN value as NULL instead of throwing an error");
 	AddOption(extension, factory, "pg_connection_cache", "BOOLEAN", boolean(true),
 	          "Whether or not to use the connection pooling. This option is deprecated, instead to disable the "
-	          "connection pooling use \"SET pg_pool_max_connections=0\"");
+	          "connection pooling use \"SET pg_pool_max_connections=0\"",
+	          UpdateConnectionCache, true, true);
 	AddOption(extension, factory, "pg_enable_remote_pushdown", "BOOLEAN", boolean(true),
 	          "Whether or not to push down whole queries into Postgres for newly attached databases");
 	AddOption(extension, factory, "pg_enable_filter_pushdown", "BOOLEAN", boolean(true),

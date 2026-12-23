@@ -122,13 +122,8 @@ dbconnector::pool::ConnectionPoolConfig PgConnectionPool::CreateConfig(Context &
 		auto value = UnsignedSetting(context, name);
 		return value ? *value : default_value;
 	};
-	auto default_max_connections = config.max_connections;
-	config.max_connections = unsigned_setting("pg_pool_max_connections", default_max_connections);
-	if (config.max_connections == default_max_connections) {
-		// the deprecated pg_connection_limit applies when pg_pool_max_connections is not set, as the original
-		// copies it into pg_pool_max_connections
-		config.max_connections = unsigned_setting("pg_connection_limit", default_max_connections);
-	}
+	// the deprecated pg_connection_limit and pg_connection_cache are mirrored into it when they are set
+	config.max_connections = unsigned_setting("pg_pool_max_connections", config.max_connections);
 	config.wait_timeout_millis = unsigned_setting("pg_pool_wait_timeout_millis", config.wait_timeout_millis);
 	config.tl_cache_enabled = BooleanSetting(context, "pg_pool_enable_thread_local_cache", config.tl_cache_enabled);
 	config.max_lifetime_millis = unsigned_setting("pg_pool_max_lifetime_millis", config.max_lifetime_millis);
