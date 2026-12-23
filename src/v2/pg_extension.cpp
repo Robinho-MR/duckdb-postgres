@@ -147,6 +147,8 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 
 	RegisterPostgresFunctions(extension, factory);
 	RegisterPostgresBinaryFunctions(extension, factory);
+	RegisterPostgresHstoreFunctions(extension, factory);
+	RegisterPostgresDucklakeFunctions(extension, factory);
 
 	auto log_type = LogType::Create(factory);
 	log_type.SetName(POSTGRES_QUERY_LOG_TYPE)

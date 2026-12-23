@@ -64,6 +64,10 @@ void PostgresScanFilterPushdown(TableFunction::FilterPushdownInput &input);
 
 void RegisterPostgresFunctions(Extension &extension, Factory &factory);
 void RegisterPostgresBinaryFunctions(Extension &extension, Factory &factory);
+//! postgres_hstore_get and postgres_hstore_to_json
+void RegisterPostgresHstoreFunctions(Extension &extension, Factory &factory);
+//! The SQL writers DuckLake calls to prune data files with stats kept in Postgres
+void RegisterPostgresDucklakeFunctions(Extension &extension, Factory &factory);
 
 //! Takes a pinned connection out of the pool of the database, for the duration of one call
 PgPooledConnection UnpinConnection(PgDatabase &database, uint64_t connection_id);

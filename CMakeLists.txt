@@ -29,8 +29,10 @@ set(POSTGRES_SCANNER_EXTENSION_FILES
     src/v2/pg_catalog.cpp
     src/v2/pg_common.cpp
     src/v2/pg_connection.cpp
+    src/v2/pg_ducklake.cpp
     src/v2/pg_extension.cpp
     src/v2/pg_functions.cpp
+    src/v2/pg_hstore.cpp
     src/v2/pg_pushdown.cpp
     src/v2/pg_reader.cpp
     src/v2/pg_scan.cpp
