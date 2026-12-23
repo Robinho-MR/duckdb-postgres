@@ -84,71 +84,6 @@ void AddQueryParam(PgQueryParams &params, const Value &value, Oid type) {
 	}
 }
 
-//! Whether the SQL holds more than one statement, which cannot be prepared
-bool HasMultipleStatements(const std::string &sql) {
-	idx_t i = 0;
-	auto size = sql.size();
-	while (i < size) {
-		auto c = sql[i];
-		if (c == '\'' || c == '"') {
-			bool backslash_escapes = c == '\'' && i > 0 && (sql[i - 1] == 'E' || sql[i - 1] == 'e');
-			i++;
-			while (i < size) {
-				if (backslash_escapes && sql[i] == '\\') {
-					i += 2;
-					continue;
-				}
-				if (sql[i] == c) {
-					if (i + 1 < size && sql[i + 1] == c) {
-						i += 2;
-						continue;
-					}
-					break;
-				}
-				i++;
-			}
-			i++;
-		} else if (c == '-' && i + 1 < size && sql[i + 1] == '-') {
-			while (i < size && sql[i] != '\n') {
-				i++;
-			}
-		} else if (c == '/' && i + 1 < size && sql[i + 1] == '*') {
-			idx_t depth = 1;
-			i += 2;
-			while (i < size && depth > 0) {
-				if (sql[i] == '/' && i + 1 < size && sql[i + 1] == '*') {
-					depth++;
-					i += 2;
-				} else if (sql[i] == '*' && i + 1 < size && sql[i + 1] == '/') {
-					depth--;
-					i += 2;
-				} else {
-					i++;
-				}
-			}
-		} else if (c == '$') {
-			// a dollar-quoted string: $tag$ ... $tag$
-			auto end = i + 1;
-			while (end < size && (std::isalnum(static_cast<unsigned char>(sql[end])) || sql[end] == '_')) {
-				end++;
-			}
-			if (end < size && sql[end] == '$' &&
-			    !(end > i + 1 && std::isdigit(static_cast<unsigned char>(sql[i + 1])))) {
-				auto tag = sql.substr(i, end - i + 1);
-				auto close = sql.find(tag, end + 1);
-				i = close == std::string::npos ? size : close + tag.size();
-			} else {
-				i = end;
-			}
-		} else if (c == ';') {
-			return true;
-		} else {
-			i++;
-		}
-	}
-	return false;
-}
-
 std::vector<std::string> ExtractPreliminaryQueries(const Value &value) {
 	std::vector<std::string> result;
 	if (value.IsNull()) {
@@ -286,7 +221,8 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 	    mode == PgQueryMode::AUTO ? database->UseTextProtocol(context) : mode == PgQueryMode::PLAIN_QUERY_TEXT;
 	bind.type_config = PgTypeConfig::FromContext(context);
 
-	bool command = !prepare || HasMultipleStatements(bind.sql);
+	// as in the original, the query is prepared: a query of more than one statement fails to prepare
+	bool command = !prepare;
 	if (!prepare && !param_values.empty()) {
 		ThrowError(ErrorCode::BINDER, "query parameters cannot be used with 'prepare=FALSE'");
 	}
@@ -362,8 +298,6 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 			bind.names.push_back(name);
 			bind.types.push_back(std::move(type));
 		}
-	} else if (!param_values.empty() && HasMultipleStatements(bind.sql)) {
-		ThrowError(ErrorCode::BINDER, "query parameters cannot be used with multiple statements");
 	}
 	if (command) {
 		bind.command_only = true;
