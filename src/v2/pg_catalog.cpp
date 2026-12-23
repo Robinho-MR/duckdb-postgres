@@ -2035,6 +2035,17 @@ void PgSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	case Alteration::DROP_COLUMN:
 		sql += " DROP COLUMN  " + pgutil::WriteIdentifier(PgColumnName(pg_table, std::string(input.GetColumnName())));
 		break;
+	case Alteration::SET_COLUMN_NOT_NULL:
+	case Alteration::DROP_COLUMN_NOT_NULL:
+		if (GetPgDatabase().RemotePushdownEnabled()) {
+			// the original runs these only as a statement pushed into Postgres
+			sql +=
+			    " ALTER COLUMN " + pgutil::WriteIdentifier(PgColumnName(pg_table, std::string(input.GetColumnName())));
+			sql += input.GetKind() == Alteration::SET_COLUMN_NOT_NULL ? " SET NOT NULL" : " DROP NOT NULL";
+			break;
+		}
+		ThrowError(ErrorCode::BINDER, "Unsupported ALTER TABLE type - Postgres tables only support RENAME TABLE, "
+		                              "RENAME COLUMN, ADD COLUMN and DROP COLUMN");
 	default:
 		ThrowError(ErrorCode::BINDER, "Unsupported ALTER TABLE type - Postgres tables only support RENAME TABLE, "
 		                              "RENAME COLUMN, ADD COLUMN and DROP COLUMN");
