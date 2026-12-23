@@ -2769,6 +2769,18 @@ private:
 		return result;
 	}
 
+	//! As the original, a date or timestamp constant is pushed only with a year from 1 to 9999
+	void CheckConstantYear(const std::string &text) {
+		if (text == "infinity" || text == "-infinity") {
+			return;
+		}
+		auto digits = text.find_first_not_of("0123456789");
+		if (digits == 0 || digits == std::string::npos || digits > 4 || text[digits] != '-' ||
+		    text.find("(BC)") != std::string::npos || text.compare(0, digits, std::string(digits, '0')) == 0) {
+			Decline("a date outside the years 1 to 9999");
+		}
+	}
+
 	std::string WriteConstant(const Constant &constant) {
 		if (constant.is_null) {
 			if (constant.type.id == LogicalTypeId::SQLNULL) {
@@ -2810,12 +2822,15 @@ private:
 			}
 			return pgutil::WriteLiteral(text);
 		case LogicalTypeId::DATE:
+			CheckConstantYear(text);
 			return "DATE " + pgutil::WriteLiteral(text);
 		case LogicalTypeId::TIME:
 			return "TIME " + pgutil::WriteLiteral(text);
 		case LogicalTypeId::TIMESTAMP:
+			CheckConstantYear(text);
 			return "TIMESTAMP " + pgutil::WriteLiteral(text);
 		case LogicalTypeId::TIMESTAMP_TZ:
+			CheckConstantYear(text);
 			requires_time_zone = true;
 			return "TIMESTAMPTZ " + pgutil::WriteLiteral(text);
 		case LogicalTypeId::INTERVAL:
