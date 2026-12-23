@@ -2878,7 +2878,8 @@ PgDatabase::PgDatabase(VirtualCatalog::AttachInput &input)
 		text_protocol_mode = ExtractTextProtocolMode(*text_option);
 	}
 	auto secret_storage_option = input.GetOption("secret_storage_table");
-	if (secret_storage_option) {
+	// SECRET_STORAGE_TABLE '' disables the storage, as in the original
+	if (secret_storage_option && (secret_storage_option->IsNull() || !secret_storage_option->ToText().empty())) {
 		ThrowError(ErrorCode::NOT_IMPLEMENTED,
 		           "The \"SECRET_STORAGE_TABLE\" option is not supported by this build of the Postgres extension");
 	}
