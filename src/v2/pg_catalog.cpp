@@ -146,7 +146,20 @@ PgResultStream::PgResultStream(PGConnection &connection, PgTransaction *transact
 }
 
 PgResultStream::~PgResultStream() {
-	ReleaseBuffer();
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		ReleaseBuffer();
+		// a stream on the transaction connection leaves the statement to the end of the transaction, whose connection
+		// may be gone by now; a pooled connection drops it when it is reset
+		if (close_on_destroy && !transaction) {
+			try {
+				ClosePreparedLocked();
+			} catch (...) {
+				// the statement is dropped with the session at the latest
+			}
+		}
+		detached = true;
+	}
 	if (transaction) {
 		transaction->ReleaseStream(*this);
 	}
@@ -159,6 +172,14 @@ void PgResultStream::ReleaseBuffer() {
 	}
 }
 
+void PgResultStream::ClosePreparedLocked() {
+	if (!prepared || !prepared->IsUsableOn(connection)) {
+		return;
+	}
+	prepared->closed = true;
+	connection.ClosePrepared(prepared->name);
+}
+
 void PgResultStream::Begin(Context *context, const std::string &query) {
 	if (transaction) {
 		transaction->BeginStream(context, *this, query);
@@ -169,10 +190,17 @@ void PgResultStream::Begin(Context *context, const std::string &query) {
 
 void PgResultStream::BeginLocked(Context *context, const std::string &query) {
 	std::lock_guard<std::mutex> guard(lock);
+	bool use_prepared = !copy && prepared && prepared->IsUsableOn(connection) && prepared->query == query;
 	if (copy) {
+		ClosePreparedLocked();
 		connection.BeginCopyFrom(context, query);
+	} else if (use_prepared) {
+		executed_prepared = true;
+		connection.BeginStream(context, query, result_format, params, prepared.get());
 	} else {
-		connection.BeginStream(context, query, result_format);
+		// the query was rewritten, or runs on another session: the statement is not needed
+		ClosePreparedLocked();
+		connection.BeginStream(context, query, result_format, params);
 	}
 	active = true;
 }
@@ -181,26 +209,42 @@ bool PgResultStream::NextCopyRow(Context *context, const char *&data, idx_t &siz
 	std::lock_guard<std::mutex> guard(lock);
 	ReleaseBuffer();
 	if (detached) {
-		if (buffered_rows.empty()) {
+		if (!fallback_rows.empty()) {
+			current_row = std::move(fallback_rows.front());
+			fallback_rows.pop_front();
+			data = current_row.data();
+			size = current_row.size();
+			return true;
+		}
+		if (!buffer) {
 			return false;
 		}
-		current_row = std::move(buffered_rows.front());
-		buffered_rows.pop_front();
-		data = current_row.data();
-		size = current_row.size();
+		while (!scan_reader || scan_row >= scan_chunk->GetRowCount()) {
+			scan_reader.reset();
+			scan_vector.reset();
+			if (!ScanBuffer()) {
+				return false;
+			}
+			scan_vector = std::make_unique<Vector>(scan_chunk->GetVector(0));
+			scan_reader = std::make_unique<VectorReader<std::string_view>>(*scan_vector);
+		}
+		// the row stays valid until the next scan of the collection
+		auto row = scan_reader->Get(scan_row++);
+		data = row.data();
+		size = static_cast<idx_t>(row.size());
 		return true;
 	}
 	if (!active) {
 		return false;
 	}
-	char *buffer = nullptr;
+	char *row_buffer = nullptr;
 	int length = 0;
-	if (!connection.ReadCopyData(context, buffer, length)) {
+	if (!connection.ReadCopyData(context, row_buffer, length)) {
 		active = false;
 		return false;
 	}
-	pq_buffer = buffer;
-	data = buffer;
+	pq_buffer = row_buffer;
+	data = row_buffer;
 	size = static_cast<idx_t>(length);
 	return true;
 }
@@ -208,12 +252,15 @@ bool PgResultStream::NextCopyRow(Context *context, const char *&data, idx_t &siz
 std::unique_ptr<PGResult> PgResultStream::NextChunk(Context *context) {
 	std::lock_guard<std::mutex> guard(lock);
 	if (detached) {
-		if (buffered_chunks.empty()) {
+		if (!buffered_chunks.empty()) {
+			auto result = std::move(buffered_chunks.front());
+			buffered_chunks.pop_front();
+			return result;
+		}
+		if (!buffer || !ScanBuffer()) {
 			return nullptr;
 		}
-		auto result = std::move(buffered_chunks.front());
-		buffered_chunks.pop_front();
-		return result;
+		return RebuildChunk();
 	}
 	if (!active) {
 		return nullptr;
@@ -221,7 +268,156 @@ std::unique_ptr<PGResult> PgResultStream::NextChunk(Context *context) {
 	auto result = connection.NextChunk(context);
 	if (!result) {
 		active = false;
+		// the result of the statement has been read: it is closed now, as the original does
+		if (executed_prepared) {
+			ClosePreparedLocked();
+		}
 	}
+	return result;
+}
+
+void PgResultStream::BufferCopyRow(Context &context, std::string_view row) {
+	if (!buffer) {
+		auto &factory = context.GetFactory();
+		std::vector<LogicalType> types;
+		types.push_back(factory.CreateType(LogicalTypeId::BLOB));
+		buffer = std::make_unique<ColumnDataCollection>(factory, types);
+		append_state = std::make_unique<ColumnDataCollection::AppendState>(buffer->CreateAppendState());
+		append_chunk = std::make_unique<DataChunk>(factory, types);
+		append_chunk->GetVector(0).SetSize(append_chunk->GetCapacity());
+		append_rows = 0;
+	}
+	append_chunk->GetVector(0).AssignStringUnsafe(append_rows++, row);
+	if (append_rows == append_chunk->GetCapacity()) {
+		FlushBuffer();
+	}
+}
+
+void PgResultStream::BufferChunk(Context &context, std::unique_ptr<PGResult> chunk) {
+	auto columns = chunk->ColumnCount();
+	if (columns == 0) {
+		// a collection needs a column: rows without columns are kept as they are
+		buffered_chunks.push_back(std::move(chunk));
+		return;
+	}
+	if (!buffer) {
+		auto &factory = context.GetFactory();
+		std::vector<LogicalType> types;
+		for (idx_t c = 0; c < columns; c++) {
+			auto col = static_cast<int>(c);
+			types.push_back(factory.CreateType(LogicalTypeId::BLOB));
+			field_names.emplace_back(PQfname(chunk->res, col) ? PQfname(chunk->res, col) : "");
+			PGresAttDesc description;
+			description.name = nullptr;
+			description.tableid = PQftable(chunk->res, col);
+			description.columnid = PQftablecol(chunk->res, col);
+			description.format = PQfformat(chunk->res, col);
+			description.typid = PQftype(chunk->res, col);
+			description.typlen = PQfsize(chunk->res, col);
+			description.atttypmod = PQfmod(chunk->res, col);
+			field_descriptions.push_back(description);
+		}
+		buffer = std::make_unique<ColumnDataCollection>(factory, types);
+		append_state = std::make_unique<ColumnDataCollection::AppendState>(buffer->CreateAppendState());
+		append_chunk = std::make_unique<DataChunk>(factory, types);
+		for (idx_t c = 0; c < columns; c++) {
+			append_chunk->GetVector(c).SetSize(append_chunk->GetCapacity());
+		}
+		append_rows = 0;
+	}
+	if (columns != field_descriptions.size()) {
+		ThrowError(ErrorCode::INTERNAL, "Postgres result chunks have different column counts");
+	}
+	std::vector<Vector> vectors;
+	for (idx_t c = 0; c < columns; c++) {
+		vectors.push_back(append_chunk->GetVector(c));
+	}
+	auto rows = chunk->Count();
+	for (idx_t row = 0; row < rows; row++) {
+		for (idx_t c = 0; c < columns; c++) {
+			if (chunk->IsNull(row, c)) {
+				vectors[c].SetNull(append_rows);
+			} else {
+				vectors[c].AssignStringUnsafe(append_rows, chunk->GetView(row, c));
+			}
+		}
+		append_rows++;
+		if (append_rows == append_chunk->GetCapacity()) {
+			vectors.clear();
+			FlushBuffer();
+			for (idx_t c = 0; c < columns; c++) {
+				vectors.push_back(append_chunk->GetVector(c));
+			}
+		}
+	}
+}
+
+void PgResultStream::FlushBuffer() {
+	if (!append_chunk || append_rows == 0) {
+		return;
+	}
+	auto columns = append_chunk->GetVectorCount();
+	for (idx_t c = 0; c < columns; c++) {
+		append_chunk->GetVector(c).SetSize(append_rows);
+	}
+	buffer->Append(*append_state, *append_chunk);
+	append_chunk->Clear();
+	for (idx_t c = 0; c < columns; c++) {
+		append_chunk->GetVector(c).SetSize(append_chunk->GetCapacity());
+	}
+	append_rows = 0;
+}
+
+bool PgResultStream::ScanBuffer() {
+	if (!scan_state) {
+		scan_state = std::make_unique<ColumnDataCollection::SharedScanState>(buffer->CreateSharedScanState());
+		worker_state = std::make_unique<ColumnDataCollection::WorkerScanState>(buffer->CreateWorkerScanState());
+	}
+	scan_row = 0;
+	return buffer->Scan(*scan_state, *worker_state, *scan_chunk);
+}
+
+std::unique_ptr<PGResult> PgResultStream::RebuildChunk() {
+	auto res = PQmakeEmptyPGresult(nullptr, PGRES_TUPLES_OK);
+	if (!res) {
+		ThrowError(ErrorCode::IO, "Failed to read the buffered Postgres result: out of memory");
+	}
+	auto result = std::make_unique<PGResult>(res);
+	auto columns = field_descriptions.size();
+	auto attributes = field_descriptions;
+	for (idx_t c = 0; c < columns; c++) {
+		attributes[c].name = field_names[c].data();
+	}
+	if (!PQsetResultAttrs(res, static_cast<int>(columns), attributes.data())) {
+		ThrowError(ErrorCode::IO, "Failed to read the buffered Postgres result: out of memory");
+	}
+	std::vector<Vector> vectors;
+	std::vector<VectorReader<std::string_view>> readers;
+	vectors.reserve(columns);
+	readers.reserve(columns);
+	for (idx_t c = 0; c < columns; c++) {
+		vectors.push_back(scan_chunk->GetVector(c));
+		readers.emplace_back(vectors.back());
+	}
+	std::string value;
+	auto rows = scan_chunk->GetRowCount();
+	for (idx_t row = 0; row < rows; row++) {
+		for (idx_t c = 0; c < columns; c++) {
+			int ok;
+			if (!readers[c].IsValid(row)) {
+				ok = PQsetvalue(res, static_cast<int>(row), static_cast<int>(c), nullptr, -1);
+			} else {
+				// libpq copies the value, but takes it as a mutable buffer
+				value.assign(readers[c].Get(row));
+				ok = PQsetvalue(res, static_cast<int>(row), static_cast<int>(c), value.data(),
+				                static_cast<int>(value.size()));
+			}
+			if (!ok) {
+				ThrowError(ErrorCode::IO, "Failed to read the buffered Postgres result: out of memory");
+			}
+		}
+	}
+	scan_row = rows;
 	return result;
 }
 
@@ -235,20 +431,55 @@ void PgResultStream::Detach(Context *context) {
 		return;
 	}
 	// the rest of the rows are buffered: the connection is needed for something else
-	if (copy) {
-		char *buffer = nullptr;
+	active = false;
+	if (!context) {
+		// without a context there is no buffer manager: the rows are kept in memory
+		if (copy) {
+			char *row_buffer = nullptr;
+			int length = 0;
+			while (connection.ReadCopyData(context, row_buffer, length)) {
+				fallback_rows.emplace_back(row_buffer, static_cast<size_t>(length));
+				PQfreemem(row_buffer);
+				row_buffer = nullptr;
+			}
+		} else {
+			while (auto result = connection.NextChunk(context)) {
+				buffered_chunks.push_back(std::move(result));
+			}
+		}
+	} else if (copy) {
+		char *row_buffer = nullptr;
 		int length = 0;
-		while (connection.ReadCopyData(context, buffer, length)) {
-			buffered_rows.emplace_back(buffer, static_cast<size_t>(length));
-			PQfreemem(buffer);
-			buffer = nullptr;
+		while (connection.ReadCopyData(context, row_buffer, length)) {
+			try {
+				BufferCopyRow(*context, std::string_view(row_buffer, static_cast<size_t>(length)));
+			} catch (...) {
+				PQfreemem(row_buffer);
+				throw;
+			}
+			PQfreemem(row_buffer);
+			row_buffer = nullptr;
 		}
 	} else {
 		while (auto result = connection.NextChunk(context)) {
-			buffered_chunks.push_back(std::move(result));
+			BufferChunk(*context, std::move(result));
 		}
 	}
-	active = false;
+	if (buffer) {
+		FlushBuffer();
+		append_state.reset();
+		append_chunk.reset();
+		std::vector<LogicalType> types;
+		auto &factory = context->GetFactory();
+		auto columns = copy ? idx_t(1) : field_descriptions.size();
+		for (idx_t c = 0; c < columns; c++) {
+			types.push_back(factory.CreateType(LogicalTypeId::BLOB));
+		}
+		scan_chunk = std::make_unique<DataChunk>(factory, types);
+	}
+	if (executed_prepared) {
+		ClosePreparedLocked();
+	}
 }
 
 //===--------------------------------------------------------------------===//

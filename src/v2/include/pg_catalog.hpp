@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string_view>
 #include <thread>
 
 namespace postgres_scanner {
@@ -117,13 +118,28 @@ public:
 	PgResultStream(PGConnection &connection, PgTransaction *transaction, bool copy, int result_format);
 	~PgResultStream();
 
-	//! Sends the query
+	//! The parameters the query is sent with, and the statement prepared for it in bind. Set before Begin; both must
+	//! outlive the stream
+	void SetParams(const PgQueryParams *query_params) {
+		params = query_params;
+	}
+	void SetPreparedStatement(std::shared_ptr<PgPreparedStatement> statement) {
+		prepared = std::move(statement);
+	}
+	//! The connection keeps its session after the scan (a pinned connection): the statement is closed when the stream
+	//! is destroyed, the rest of its result is read for that
+	void SetCloseOnDestroy(bool value) {
+		close_on_destroy = value;
+	}
+	//! Sends the query. A plain query runs the prepared statement when it is the same query on the same session; the
+	//! statement is closed otherwise, and once its result has been read
 	void Begin(Context *context, const std::string &query);
 	//! COPY: the next row of the data, false at its end. The buffer stays valid until the next call
 	bool NextCopyRow(Context *context, const char *&data, idx_t &size);
 	//! A plain query: the next chunk of rows, nothing at the end
 	std::unique_ptr<PGResult> NextChunk(Context *context);
-	//! Reads the rest of the rows from the connection, so that it can be used for something else
+	//! Reads the rest of the rows from the connection, so that it can be used for something else. They are kept in a
+	//! collection of DuckDB's buffer manager, subject to the memory limit
 	void Detach(Context *context);
 
 private:
@@ -131,19 +147,49 @@ private:
 	friend class PgTransaction;
 	//! Sends the query, the lock of the transaction connection is held
 	void BeginLocked(Context *context, const std::string &query);
+	//! Closes the prepared statement if it is still prepared on the connection; the lock of the stream is held
+	void ClosePreparedLocked();
+	//! Appends a row of COPY data, or the rows of a chunk of a plain query, to the buffered rows
+	void BufferCopyRow(Context &context, std::string_view row);
+	void BufferChunk(Context &context, std::unique_ptr<PGResult> chunk);
+	void FlushBuffer();
+	//! The next buffered chunk of the collection, false at its end
+	bool ScanBuffer();
+	//! The scanned chunk as the result of a plain query
+	std::unique_ptr<PGResult> RebuildChunk();
 
 private:
 	PGConnection &connection;
 	PgTransaction *transaction;
 	bool copy;
 	int result_format;
+	const PgQueryParams *params = nullptr;
+	std::shared_ptr<PgPreparedStatement> prepared;
+	//! The prepared statement was executed: it is closed once its result is read
+	bool executed_prepared = false;
+	bool close_on_destroy = false;
 	std::mutex lock;
 	bool active = false;
 	bool detached = false;
 	char *pq_buffer = nullptr;
 	std::string current_row;
-	std::deque<std::string> buffered_rows;
+	//! The buffered rows: COPY data as one BLOB per row, or the fields of a plain query as one BLOB column each
+	std::unique_ptr<ColumnDataCollection> buffer;
+	std::unique_ptr<ColumnDataCollection::AppendState> append_state;
+	std::unique_ptr<DataChunk> append_chunk;
+	idx_t append_rows = 0;
+	std::unique_ptr<ColumnDataCollection::SharedScanState> scan_state;
+	std::unique_ptr<ColumnDataCollection::WorkerScanState> worker_state;
+	std::unique_ptr<DataChunk> scan_chunk;
+	std::unique_ptr<Vector> scan_vector;
+	std::unique_ptr<VectorReader<std::string_view>> scan_reader;
+	idx_t scan_row = 0;
+	//! The columns of the chunks of a plain query, to rebuild them from the buffer
+	std::vector<std::string> field_names;
+	std::vector<PGresAttDesc> field_descriptions;
+	//! Rows kept as they are: the chunks of a plain query without columns, and the rows read without a context
 	std::deque<std::unique_ptr<PGResult>> buffered_chunks;
+	std::deque<std::string> fallback_rows;
 };
 
 class PgTransaction final : public VirtualCatalogTransaction {

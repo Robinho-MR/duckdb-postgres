@@ -164,8 +164,8 @@ std::string PGConnection::GetErrorMessage(PGresult *result, PGconn *conn) {
 	return message;
 }
 
-//! The extra info of the error: the SQLSTATE tells errors apart in any language of the server. Absent if the server sent
-//! none, e.g. for connection-level or client-generated errors
+//! The extra info of the error: the SQLSTATE tells errors apart in any language of the server. Absent if the server
+//! sent none, e.g. for connection-level or client-generated errors
 static std::map<std::string, std::string> ErrorInfo(PGresult *result) {
 	std::map<std::string, std::string> info;
 	auto state = result ? PQresultErrorField(result, PG_DIAG_SQLSTATE) : nullptr;
@@ -556,6 +556,8 @@ void PGConnection::Reset(const std::string &health_check_query) {
 		if (tx_status == PQTRANS_INTRANS || tx_status == PQTRANS_INERROR) {
 			PGResult rollback(PQexec(connection, "ROLLBACK"));
 		}
+		// the prepared statements of the session are dropped
+		session_id = NextSessionId();
 		PGResult discard(PQexec(connection, "DISCARD ALL"));
 		if (PQresultStatus(discard.res) == PGRES_COMMAND_OK) {
 			return;
@@ -690,19 +692,28 @@ std::vector<std::unique_ptr<PGResult>> PGConnection::ExecuteQueries(Context *con
 	return results;
 }
 
+//! The arrays libpq takes the parameters of a query in
+struct ParamArrays {
+	explicit ParamArrays(const PgQueryParams &params) {
+		for (idx_t i = 0; i < params.types.size(); i++) {
+			bool null = params.is_null[i];
+			values.push_back(null ? nullptr : params.values[i].data());
+			lengths.push_back(null ? 0 : static_cast<int>(params.values[i].size()));
+		}
+	}
+	std::vector<const char *> values;
+	std::vector<int> lengths;
+};
+
 std::unique_ptr<PGResult> PGConnection::QueryParams(Context *context, const std::string &query,
-                                                    const std::vector<std::optional<std::string>> &params,
-                                                    int result_format) {
+                                                    const PgQueryParams &params, int result_format) {
 	PrintQuery(query);
 	auto start_time = CurrentTimeMillis();
 	std::lock_guard<std::mutex> guard(connection_lock);
 	PrepareForCommand(context);
-	std::vector<const char *> values;
-	for (auto &param : params) {
-		values.push_back(param ? param->c_str() : nullptr);
-	}
-	int sent = PQsendQueryParams(GetConn(), query.c_str(), static_cast<int>(params.size()), nullptr, values.data(),
-	                             nullptr, nullptr, result_format);
+	ParamArrays arrays(params);
+	int sent = PQsendQueryParams(GetConn(), query.c_str(), params.Count(), params.types.data(), arrays.values.data(),
+	                             arrays.lengths.data(), params.formats.data(), result_format);
 	PGresult *result;
 	try {
 		result = sent ? GetLastResult(context) : nullptr;
@@ -717,41 +728,101 @@ std::unique_ptr<PGResult> PGConnection::QueryParams(Context *context, const std:
 	return std::make_unique<PGResult>(result);
 }
 
-std::unique_ptr<PGResult> PGConnection::Describe(Context *context, const std::string &query) {
-	PrintQuery("PREPARE <unnamed>: " + query);
+std::unique_ptr<PGResult> PGConnection::Describe(Context *context, const std::string &query,
+                                                 const std::string &statement_name) {
+	PrintQuery("PREPARE " + (statement_name.empty() ? std::string("<unnamed>") : statement_name) + ": " + query);
 	std::lock_guard<std::mutex> guard(connection_lock);
 	PrepareForCommand(context);
+	auto name = statement_name.c_str();
 	// as in the original, only the execution of a query is logged, not its preparation
-	auto result = PQsendPrepare(GetConn(), "", query.c_str(), 0, nullptr) ? GetLastResult(context) : nullptr;
+	PGresult *result;
+	try {
+		result = PQsendPrepare(GetConn(), name, query.c_str(), 0, nullptr) ? GetLastResult(context) : nullptr;
+	} catch (...) {
+		// interrupted: if the server prepared the statement before the cancel request arrived, nothing would close it.
+		// Closing a statement that does not exist is not an error
+		if (connection && !statement_name.empty()) {
+			PGResult close_result(PQclosePrepared(connection, name));
+		}
+		throw;
+	}
 	if (!result || PQresultStatus(result) != PGRES_COMMAND_OK) {
 		ThrowResultError(result, "Failed to prepare query: ");
 	}
 	PQclear(result);
-	result = PQsendDescribePrepared(GetConn(), "") ? GetLastResult(context) : nullptr;
+	try {
+		result = PQsendDescribePrepared(GetConn(), name) ? GetLastResult(context) : nullptr;
+	} catch (...) {
+		if (connection && !statement_name.empty()) {
+			PGResult close_result(PQclosePrepared(connection, name));
+		}
+		throw;
+	}
 	if (!result || PQresultStatus(result) != PGRES_COMMAND_OK) {
+		if (connection && !statement_name.empty()) {
+			PGResult close_result(PQclosePrepared(connection, name));
+		}
 		ThrowResultError(result, "Failed to describe prepared statement: ");
 	}
 	return std::make_unique<PGResult>(result);
 }
 
+void PGConnection::ClosePrepared(const std::string &statement_name) {
+	std::lock_guard<std::mutex> guard(connection_lock);
+	// the rest of a result that was not read to the end is discarded, without cancelling its command
+	PrepareForCommand(nullptr);
+	PGconn *conn = GetConn();
+	auto result = PQclosePrepared(conn, statement_name.c_str());
+	if (!result || PQresultStatus(result) != PGRES_COMMAND_OK) {
+		ThrowResultError(result, "Failed to close prepared statement \"" + statement_name + "\": ");
+	}
+	PQclear(result);
+}
+
+uint64_t PGConnection::NextSessionId() {
+	static std::atomic<uint64_t> counter {1};
+	return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool PgPreparedStatement::IsUsableOn(const PGConnection &other) const {
+	return !closed && connection == &other && other.GetSessionId() == session_id;
+}
+
+std::string PgPreparedStatement::GenerateName() {
+	// statement names only need to be unique within a Postgres session, a process-wide counter guarantees this
+	static std::atomic<uint64_t> counter {0};
+	return "duckdb_stmt_" + std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
+}
+
 //===--------------------------------------------------------------------===//
 // Result streams
 //===--------------------------------------------------------------------===//
-void PGConnection::BeginStream(Context *context, const std::string &query, int result_format) {
+void PGConnection::BeginStream(Context *context, const std::string &query, int result_format,
+                               const PgQueryParams *params, const PgPreparedStatement *statement) {
 	PrintQuery(query);
 	auto start_time = CurrentTimeMillis();
 	std::lock_guard<std::mutex> guard(connection_lock);
 	PrepareForCommand(context);
 	PGconn *conn = GetConn();
 	int sent;
-	if (result_format == 0) {
+	std::string error_prefix = "Failed to execute query: ";
+	PgQueryParams no_params;
+	auto &query_params = params ? *params : no_params;
+	ParamArrays arrays(query_params);
+	if (statement) {
+		sent = PQsendQueryPrepared(conn, statement->name.c_str(), query_params.Count(), arrays.values.data(),
+		                           arrays.lengths.data(), query_params.formats.data(), result_format);
+		error_prefix = "Failed to execute prepared statement \"" + statement->name + "\": ";
+	} else if (result_format == 0 && query_params.Empty()) {
 		sent = PQsendQuery(conn, query.c_str());
 	} else {
-		sent = PQsendQueryParams(conn, query.c_str(), 0, nullptr, nullptr, nullptr, nullptr, result_format);
+		sent =
+		    PQsendQueryParams(conn, query.c_str(), query_params.Count(), query_params.types.data(),
+		                      arrays.values.data(), arrays.lengths.data(), query_params.formats.data(), result_format);
 	}
 	LogQuery(context, query, start_time);
 	if (!sent) {
-		ThrowError(ErrorCode::INVALID, "Failed to execute query: " + std::string(PQerrorMessage(conn)));
+		ThrowError(ErrorCode::INVALID, error_prefix + std::string(PQerrorMessage(conn)));
 	}
 	if (!PQsetChunkedRowsMode(conn, STREAM_CHUNK_ROWS)) {
 		std::string error = PQerrorMessage(conn);

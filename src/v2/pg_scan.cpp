@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <map>
 
 namespace postgres_scanner {
 
@@ -41,6 +42,22 @@ namespace {
 //===--------------------------------------------------------------------===//
 // States
 //===--------------------------------------------------------------------===//
+//! The scans of a database in a query. A query with more than one materializes their streams in the buffer manager,
+//! as the original does
+struct PgScanRegistry {
+	struct Entry {
+		idx_t registered = 0;
+		idx_t alive = 0;
+	};
+	std::mutex lock;
+	std::map<std::pair<const PgDatabase *, idx_t>, Entry> scans;
+};
+
+PgScanRegistry &GetScanRegistry() {
+	static auto *registry = new PgScanRegistry();
+	return *registry;
+}
+
 struct PgScanGlobalState {
 	std::mutex lock;
 	PgDatabase *database = nullptr;
@@ -62,11 +79,44 @@ struct PgScanGlobalState {
 	//! A command of postgres_query / postgres_execute: its row count, returned once
 	bool command_done = false;
 	int64_t command_rows = 0;
-	//! The result of a query with parameters, read whole
-	std::unique_ptr<PGResult> params_result;
-	bool params_result_taken = false;
+	//! The scan is counted in the registry for this query
+	std::optional<idx_t> registered_query;
+	bool materialize_checked = false;
+	bool materialize = false;
+
+	std::pair<const PgDatabase *, idx_t> RegistryKey(idx_t query_id) const {
+		return std::make_pair(static_cast<const PgDatabase *>(database), query_id);
+	}
+	void Register(idx_t query_id) {
+		auto &registry = GetScanRegistry();
+		std::lock_guard<std::mutex> guard(registry.lock);
+		auto &entry = registry.scans[RegistryKey(query_id)];
+		entry.registered++;
+		entry.alive++;
+		registered_query = query_id;
+	}
+	//! Whether the streams of the scan are materialized: other scans of the database run in the query
+	bool ShouldMaterialize() {
+		std::lock_guard<std::mutex> guard(lock);
+		if (!materialize_checked && registered_query) {
+			auto &registry = GetScanRegistry();
+			std::lock_guard<std::mutex> registry_guard(registry.lock);
+			auto entry = registry.scans.find(RegistryKey(*registered_query));
+			materialize = entry != registry.scans.end() && entry->second.registered > 1;
+		}
+		materialize_checked = true;
+		return materialize;
+	}
 
 	~PgScanGlobalState() {
+		if (registered_query) {
+			auto &registry = GetScanRegistry();
+			std::lock_guard<std::mutex> guard(registry.lock);
+			auto entry = registry.scans.find(RegistryKey(*registered_query));
+			if (entry != registry.scans.end() && --entry->second.alive == 0) {
+				registry.scans.erase(entry);
+			}
+		}
 		if (own_connection && own_connection_pinned) {
 			try {
 				own_connection.PinBack();
@@ -96,8 +146,6 @@ struct PgScanLocalState {
 	bool header_read = false;
 	std::unique_ptr<PGResult> chunk;
 	idx_t chunk_row = 0;
-	//! The rows of a query with parameters
-	PGResult *params_result = nullptr;
 
 	~PgScanLocalState() {
 		stream.reset();
@@ -324,23 +372,29 @@ void PostgresScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	for (auto &query : bind.preliminary_queries) {
 		connection->Execute(&context, query);
 	}
-	if (bind.command_only || !bind.params.empty()) {
+	bool copy = !(bind.use_text_protocol || bind.query_mode == PgQueryMode::PLAIN_QUERY_BINARY);
+	auto &statement = bind.prepared_statement;
+	if (statement && statement->IsUsableOn(*connection) && (bind.command_only || copy)) {
+		// a command and a COPY do not execute the statement prepared in bind
+		statement->closed = true;
+		connection->ClosePrepared(statement->name);
+	}
+	if (bind.command_only) {
 		// run at execution rather than bind, so that EXPLAIN does not run it
 		// a command without parameters runs as a simple query, which can hold several statements
-		auto result = bind.params.empty()
-		                  ? connection->Query(&context, bind.sql)
-		                  : connection->QueryParams(&context, bind.sql, bind.params, bind.command_only ? 0 : 1);
+		auto result = bind.params.Empty() ? connection->Query(&context, bind.sql)
+		                                  : connection->QueryParams(&context, bind.sql, bind.params, 0);
 		if (bind.clear_catalog_cache && gstate->transaction) {
 			gstate->transaction->GetDatabase().ClearCache();
 		}
-		if (bind.command_only) {
-			gstate->command_rows = result->AffectedRows();
-		} else {
-			gstate->params_result = std::move(result);
-		}
+		gstate->command_rows = result->AffectedRows();
 		input.SetMaxThreads(1);
 		input.SetGlobalState<PgScanGlobalHolder>(PgScanGlobalHolder {std::move(gstate)});
 		return;
+	}
+	auto query_id = context.GetQueryId();
+	if (query_id) {
+		gstate->Register(*query_id);
 	}
 	BuildSelectList(bind, *gstate, UsesTextProtocol(bind));
 	gstate->max_threads = bind.max_threads;
@@ -371,7 +425,7 @@ void PostgresScanInitLocal(TableFunction::InitLocalInput &input) {
 	lstate->database = gstate.database;
 	lstate->transaction = gstate.transaction;
 	lstate->parser = std::make_unique<PgBinaryParser>(bind.type_config);
-	if (bind.command_only || gstate.params_result) {
+	if (bind.command_only) {
 		input.SetLocalState<PgScanLocalHolder>(PgScanLocalHolder {std::move(lstate)});
 		return;
 	}
@@ -455,37 +509,12 @@ void PostgresScanExec(TableFunction::ExecInput &input) {
 	}
 	auto capacity = output.GetCapacity();
 	std::vector<VectorSink> sinks;
-	auto &types = gstate.params_result ? bind.types : gstate.column_types;
+	auto &types = gstate.column_types;
 	for (idx_t i = 0; i < output.GetVectorCount(); i++) {
-		auto &type =
-		    gstate.params_result ? types[gstate.column_ids[i] < types.size() ? gstate.column_ids[i] : 0] : types[i];
-		sinks.emplace_back(output.GetVector(i), type, &factory);
+		sinks.emplace_back(output.GetVector(i), types[i], &factory);
 		sinks.back().Begin(capacity);
 	}
 	idx_t row = 0;
-	if (gstate.params_result) {
-		// a query with parameters: every column of the result is read, projected here
-		std::lock_guard<std::mutex> guard(gstate.lock);
-		auto &result = *gstate.params_result;
-		while (row < capacity && lstate.chunk_row < result.Count()) {
-			for (idx_t c = 0; c < sinks.size(); c++) {
-				auto column = gstate.column_ids[c];
-				if (column >= bind.types.size() || result.IsNull(lstate.chunk_row, column)) {
-					sinks[c].SetNull(row);
-					continue;
-				}
-				auto value = result.GetView(lstate.chunk_row, column);
-				lstate.parser->SetBuffer(value.data(), value.size());
-				lstate.parser->ParseValue(sinks[c], static_cast<int32_t>(value.size()), row);
-			}
-			lstate.chunk_row++;
-			row++;
-		}
-		for (auto &sink : sinks) {
-			sink.Finish(row);
-		}
-		return;
-	}
 	bool copy = !(bind.use_text_protocol || bind.query_mode == PgQueryMode::PLAIN_QUERY_BINARY);
 	while (row < capacity && !lstate.finished) {
 		if (!lstate.has_task) {
@@ -502,7 +531,14 @@ void PostgresScanExec(TableFunction::ExecInput &input) {
 			lstate.stream = std::make_unique<PgResultStream>(*lstate.connection,
 			                                                 lstate.on_transaction ? lstate.transaction : nullptr, copy,
 			                                                 bind.use_text_protocol ? 0 : 1);
+			lstate.stream->SetParams(&bind.params);
+			lstate.stream->SetPreparedStatement(bind.prepared_statement);
+			lstate.stream->SetCloseOnDestroy(gstate.own_connection_pinned && !lstate.on_transaction);
 			lstate.stream->Begin(&context, lstate.sql);
+			if (gstate.ShouldMaterialize()) {
+				// another scan of the database runs in the query: the rows are read whole into the buffer manager
+				lstate.stream->Detach(&context);
+			}
 			lstate.exec = true;
 			lstate.header_read = false;
 			lstate.chunk.reset();

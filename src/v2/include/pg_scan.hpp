@@ -48,7 +48,9 @@ struct PgScanBindData {
 	bool command_only = false;
 	bool clear_catalog_cache = false;
 	std::vector<std::string> preliminary_queries;
-	std::vector<std::optional<std::string>> params;
+	PgQueryParams params;
+	//! The statement postgres_query prepared in bind, shared by the executions of a prepared DuckDB statement
+	std::shared_ptr<PgPreparedStatement> prepared_statement;
 
 	//! Sets the pages of a table, which decide whether it is read in ctid ranges
 	void SetTablePages(Context &context, const PgDatabase &database, int64_t approx_num_pages, bool parallel);

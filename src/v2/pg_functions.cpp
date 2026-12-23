@@ -2,6 +2,7 @@
 #include "pg_writer.hpp"
 
 #include <cctype>
+#include <cstring>
 
 namespace postgres_scanner {
 
@@ -20,6 +21,67 @@ std::string StripTrailingSemicolon(std::string sql) {
 		sql.pop_back();
 	}
 	return sql;
+}
+
+void AppendBigEndian(std::string &out, uint64_t value, idx_t bytes) {
+	for (idx_t i = bytes; i > 0; i--) {
+		out.push_back(static_cast<char>((value >> ((i - 1) * 8)) & 0xFF));
+	}
+}
+
+//! A query parameter as the original sends it: strings as text, integers and floats in the binary format
+void AddQueryParam(PgQueryParams &params, const Value &value, Oid type) {
+	params.types.push_back(type);
+	params.formats.push_back(1);
+	params.is_null.push_back(value.IsNull());
+	params.values.emplace_back();
+	if (value.IsNull()) {
+		return;
+	}
+	auto &data = params.values.back();
+	switch (value.GetLogicalType().GetTypeId()) {
+	case LogicalTypeId::VARCHAR:
+		data = std::string(value.Get<varchar_t>().view());
+		params.formats.back() = 0;
+		break;
+	case LogicalTypeId::TINYINT:
+		AppendBigEndian(data, static_cast<uint16_t>(value.Get<int8_t>()), 2);
+		break;
+	case LogicalTypeId::UTINYINT:
+		AppendBigEndian(data, value.Get<uint8_t>(), 2);
+		break;
+	case LogicalTypeId::SMALLINT:
+		AppendBigEndian(data, static_cast<uint16_t>(value.Get<int16_t>()), 2);
+		break;
+	case LogicalTypeId::USMALLINT:
+		AppendBigEndian(data, value.Get<uint16_t>(), 4);
+		break;
+	case LogicalTypeId::INTEGER:
+		AppendBigEndian(data, static_cast<uint32_t>(value.Get<int32_t>()), 4);
+		break;
+	case LogicalTypeId::UINTEGER:
+		AppendBigEndian(data, value.Get<uint32_t>(), 8);
+		break;
+	case LogicalTypeId::BIGINT:
+		AppendBigEndian(data, static_cast<uint64_t>(value.Get<int64_t>()), 8);
+		break;
+	case LogicalTypeId::FLOAT: {
+		auto number = value.Get<float>();
+		uint32_t bits;
+		std::memcpy(&bits, &number, sizeof(bits));
+		AppendBigEndian(data, bits, 4);
+		break;
+	}
+	case LogicalTypeId::DOUBLE: {
+		auto number = value.Get<double>();
+		uint64_t bits;
+		std::memcpy(&bits, &number, sizeof(bits));
+		AppendBigEndian(data, bits, 8);
+		break;
+	}
+	default:
+		ThrowError(ErrorCode::BINDER, "Unsupported parameter type: " + value.GetLogicalType().ToText());
+	}
 }
 
 //! Whether the SQL holds more than one statement, which cannot be prepared
@@ -154,6 +216,7 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 	std::optional<bool> modifies_database;
 	std::optional<PgQueryMode> query_mode;
 	bool has_params = false;
+	std::vector<Value> param_values;
 	auto flag = [](const Value &value, bool default_value) {
 		return value.IsNull() ? default_value : value.Get<bool>();
 	};
@@ -173,12 +236,7 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 			}
 			has_params = true;
 			for (idx_t i = 0; i < value.GetChildCount(); i++) {
-				auto child = value.GetChild(i);
-				if (child.IsNull()) {
-					bind.params.emplace_back();
-				} else {
-					bind.params.emplace_back(PostgresText(child, 0, false));
-				}
+				param_values.push_back(value.GetChild(i));
 			}
 		} else if (name == "suppress_dml_output" && !execute) {
 			suppress_output = flag(value, false);
@@ -220,7 +278,7 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 		mode = GetQueryMode(context);
 	} else if (BooleanSetting(context, "pg_use_text_protocol", false)) {
 		mode = PgQueryMode::PLAIN_QUERY_TEXT;
-	} else if (!bind.params.empty()) {
+	} else if (!param_values.empty()) {
 		mode = PgQueryMode::PLAIN_QUERY_BINARY;
 	}
 	bind.query_mode = mode;
@@ -229,7 +287,7 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 	bind.type_config = PgTypeConfig::FromContext(context);
 
 	bool command = !prepare || HasMultipleStatements(bind.sql);
-	if (!prepare && !bind.params.empty()) {
+	if (!prepare && !param_values.empty()) {
 		ThrowError(ErrorCode::BINDER, "query parameters cannot be used with 'prepare=FALSE'");
 	}
 	std::vector<std::string> names;
@@ -249,14 +307,50 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 			own_connection = database->GetPool().Acquire();
 			connection = &own_connection.GetConnection();
 		}
-		auto description = connection->Describe(&context, bind.sql);
+		// a COPY does not execute the statement, it only needs the description of the unnamed one. Otherwise the
+		// scan executes the named statement when it runs the same query on the same session
+		bool copy = !(bind.use_text_protocol || mode == PgQueryMode::PLAIN_QUERY_BINARY);
+		std::shared_ptr<PgPreparedStatement> statement;
+		if (!copy || !param_values.empty()) {
+			statement = std::make_shared<PgPreparedStatement>();
+			statement->name = PgPreparedStatement::GenerateName();
+			statement->query = bind.sql;
+			statement->connection = connection;
+			statement->session_id = connection->GetSessionId();
+		}
+		auto description = connection->Describe(&context, bind.sql, statement ? statement->name : std::string());
+		// the statement is closed when the bind fails after it was prepared
+		struct CloseOnFailure {
+			std::shared_ptr<PgPreparedStatement> statement;
+			PGConnection *connection;
+			~CloseOnFailure() {
+				if (statement && statement->IsUsableOn(*connection)) {
+					statement->closed = true;
+					try {
+						connection->ClosePrepared(statement->name);
+					} catch (...) {
+						// the statement is dropped with the session at the latest
+					}
+				}
+			}
+		} close_on_failure {statement, connection};
 		auto nparams = static_cast<idx_t>(PQnparams(description->res));
-		if (nparams != bind.params.size()) {
+		if (nparams != param_values.size()) {
 			ThrowError(ErrorCode::BINDER,
 			           "Incorrect number of parameters specified, expected: " + std::to_string(nparams) +
-			               ", actual: " + std::to_string(bind.params.size()));
+			               ", actual: " + std::to_string(param_values.size()));
+		}
+		for (idx_t p = 0; p < nparams; p++) {
+			AddQueryParam(bind.params, param_values[p], PQparamtype(description->res, static_cast<int>(p)));
 		}
 		auto nfields = PQnfields(description->res);
+		if (nfields > 0 && copy && database->GetVersion().type_v == PostgresInstanceType::REDSHIFT) {
+			ThrowError(ErrorCode::BINDER,
+			           "Redshift does not support the binary COPY protocol (requested with the 'COPY_BINARY' query "
+			           "mode or the USE_TEXT_PROTOCOL FALSE attach option), use query mode 'PLAIN_QUERY_BINARY' or "
+			           "'PLAIN_QUERY_TEXT'");
+		}
+		bind.prepared_statement = std::move(close_on_failure.statement);
 		if (nfields <= 0) {
 			command = true;
 		}
@@ -268,7 +362,7 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 			bind.names.push_back(name);
 			bind.types.push_back(std::move(type));
 		}
-	} else if (!bind.params.empty() && HasMultipleStatements(bind.sql)) {
+	} else if (!param_values.empty() && HasMultipleStatements(bind.sql)) {
 		ThrowError(ErrorCode::BINDER, "query parameters cannot be used with multiple statements");
 	}
 	if (command) {

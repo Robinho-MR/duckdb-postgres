@@ -14,10 +14,12 @@
 
 #include <libpq-fe.h>
 
+#include <atomic>
 #include <exception>
 #include <memory>
-#include <atomic>
 #include <mutex>
+#include <string>
+#include <vector>
 
 namespace postgres_scanner {
 
@@ -71,6 +73,40 @@ public:
 	PGresult *res;
 };
 
+//! The parameters of a query, as the original passes them: integers and floats in the binary format, strings as text
+struct PgQueryParams {
+	//! The type of each parameter, as Postgres described it
+	std::vector<Oid> types;
+	std::vector<std::string> values;
+	std::vector<bool> is_null;
+	std::vector<int> formats;
+
+	bool Empty() const {
+		return types.empty();
+	}
+	int Count() const {
+		return static_cast<int>(types.size());
+	}
+};
+
+class PGConnection;
+
+//! A statement prepared on a connection under a name, executed by the scan when it runs the same query on the same
+//! session; it is closed when it has been executed or will not be
+struct PgPreparedStatement {
+	std::string name;
+	std::string query;
+	//! The connection and its session the statement was prepared on. The connection is only compared, never used
+	const PGConnection *connection = nullptr;
+	uint64_t session_id = 0;
+	std::atomic<bool> closed {false};
+
+	//! Whether the statement is still prepared on the session of the connection
+	bool IsUsableOn(const PGConnection &other) const;
+	//! A name that is unique in the process
+	static std::string GenerateName();
+};
+
 class PGConnection {
 public:
 	//! Connects to the server, the error names the attach path (the connection string can hold a password)
@@ -100,15 +136,25 @@ public:
 	std::unique_ptr<PGResult> QueryNoInterrupt(Context *context, const std::string &query);
 	//! Runs several statements, the results of those that return rows
 	std::vector<std::unique_ptr<PGResult>> ExecuteQueries(Context *context, const std::string &queries);
-	//! Runs a query with parameters in the text format, the result in the given format (0 text, 1 binary)
-	std::unique_ptr<PGResult> QueryParams(Context *context, const std::string &query,
-	                                      const std::vector<std::optional<std::string>> &params, int result_format);
+	//! Runs a query with parameters, the result in the given format (0 text, 1 binary)
+	std::unique_ptr<PGResult> QueryParams(Context *context, const std::string &query, const PgQueryParams &params,
+	                                      int result_format);
 
-	//! Prepares the unnamed statement of a query and describes its parameters and result columns
-	std::unique_ptr<PGResult> Describe(Context *context, const std::string &query);
+	//! Prepares a query, as the unnamed statement when the name is empty, and describes its parameters and result
+	//! columns. A named statement that was prepared is closed again when the description fails
+	std::unique_ptr<PGResult> Describe(Context *context, const std::string &query,
+	                                   const std::string &statement_name = std::string());
+	//! Closes a named statement prepared on this connection. The rest of a result that is not read is discarded first
+	void ClosePrepared(const std::string &statement_name);
+	//! Changes when the prepared statements of the session are dropped (DISCARD ALL, a reconnect)
+	uint64_t GetSessionId() const {
+		return session_id;
+	}
 
-	//! Sends a query whose rows are read in chunks with NextChunk
-	void BeginStream(Context *context, const std::string &query, int result_format);
+	//! Sends a query whose rows are read in chunks with NextChunk: the text of the query with its parameters (if any),
+	//! or the prepared statement of the same query
+	void BeginStream(Context *context, const std::string &query, int result_format,
+	                 const PgQueryParams *params = nullptr, const PgPreparedStatement *statement = nullptr);
 	//! The next chunk of rows of the stream, nothing at its end
 	std::unique_ptr<PGResult> NextChunk(Context *context);
 
@@ -139,8 +185,9 @@ public:
 	static std::string GetErrorMessage(PGresult *result, PGconn *conn);
 
 private:
-	explicit PGConnection(PGconn *conn) : connection(conn) {
+	explicit PGConnection(PGconn *conn) : connection(conn), session_id(NextSessionId()) {
 	}
+	static uint64_t NextSessionId();
 
 	struct WaitState {
 		explicit WaitState(Context *context) : context(context) {
@@ -177,6 +224,7 @@ private:
 	PGconn *connection = nullptr;
 	bool stream_active = false;
 	bool stream_cancelled = false;
+	std::atomic<uint64_t> session_id;
 };
 
 } // namespace postgres_scanner
