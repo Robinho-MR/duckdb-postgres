@@ -13,8 +13,10 @@
 #include "duckdb_cpp.hpp"
 
 #include <cstdint>
+#include <new>
 #include <optional>
 #include <map>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -87,5 +89,27 @@ void SetDebugPrintQueries(bool enabled);
 
 //! The log type the queries sent to Postgres are written as
 constexpr const char *POSTGRES_QUERY_LOG_TYPE = "PostgresQueryLog";
+
+//! A function-local static that is never destroyed: queries can still run while the process exits
+template <class T>
+class NoDestructor {
+public:
+	template <class... ARGS>
+	explicit NoDestructor(ARGS &&...args) {
+		new (storage) T(std::forward<ARGS>(args)...);
+	}
+	NoDestructor(const NoDestructor &) = delete;
+	NoDestructor &operator=(const NoDestructor &) = delete;
+
+	T &operator*() {
+		return *std::launder(reinterpret_cast<T *>(storage));
+	}
+	T *operator->() {
+		return std::launder(reinterpret_cast<T *>(storage));
+	}
+
+private:
+	alignas(T) unsigned char storage[sizeof(T)];
+};
 
 } // namespace postgres_scanner

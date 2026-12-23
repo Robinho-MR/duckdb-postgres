@@ -21,7 +21,7 @@ static constexpr idx_t DISCARD_CHECK_INTERVAL_ROWS = 1024;
 static constexpr int STREAM_CHUNK_ROWS = 2048;
 
 static std::mutex &LibpqInitLock() {
-	static std::mutex *lock = new std::mutex();
+	static NoDestructor<std::mutex> lock;
 	return *lock;
 }
 static bool libpq_connect_succeeded = false;

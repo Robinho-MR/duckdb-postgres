@@ -39,12 +39,12 @@ static const char VIEW_TABLE_PREFIX[] = "__postgres_view__";
 // The attached databases
 //===--------------------------------------------------------------------===//
 static std::mutex &RegistryLock() {
-	static std::mutex *lock = new std::mutex();
+	static NoDestructor<std::mutex> lock;
 	return *lock;
 }
 
 static std::set<PgDatabase *> &Registry() {
-	static std::set<PgDatabase *> *registry = new std::set<PgDatabase *>();
+	static NoDestructor<std::set<PgDatabase *>> registry;
 	return *registry;
 }
 

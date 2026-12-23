@@ -43,7 +43,8 @@ namespace {
 // States
 //===--------------------------------------------------------------------===//
 //! The scans of a database in a query. A query with more than one materializes their streams in the buffer manager,
-//! as the original does
+//! as the original does. The count does not depend on the order the scans are initialized in for correctness: a scan
+//! that begins before another registers is detached by the transaction when the connection is used again
 struct PgScanRegistry {
 	struct Entry {
 		idx_t registered = 0;
@@ -54,7 +55,7 @@ struct PgScanRegistry {
 };
 
 PgScanRegistry &GetScanRegistry() {
-	static auto *registry = new PgScanRegistry();
+	static NoDestructor<PgScanRegistry> registry;
 	return *registry;
 }
 
