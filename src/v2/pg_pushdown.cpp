@@ -2509,6 +2509,18 @@ private:
 			result.text = text;
 			return true;
 		}
+		if (kind == "HEX") {
+			// a BLOB constant, e.g. a folded cast: its bytes as hexadecimal digits, kept in DuckDB's \xHH text
+			if (text.size() % 2 != 0 || text.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+				return false;
+			}
+			result.type = PType(LogicalTypeId::BLOB);
+			result.text.clear();
+			for (idx_t i = 0; i < text.size(); i += 2) {
+				result.text += "\\x" + text.substr(i, 2);
+			}
+			return true;
+		}
 		return false;
 	}
 
