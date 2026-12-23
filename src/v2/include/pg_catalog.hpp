@@ -50,6 +50,10 @@ struct PgColumnInfo {
 	bool not_null = false;
 	//! 'd' for a default of Postgres, 'g' for a generated column, 0 otherwise
 	char default_kind = 0;
+	//! For a table created in this database: the DuckDB type it was created with when it only differs by its alias
+	//! (e.g. JSON), and its default as DuckDB SQL, as the original keeps the created entry
+	std::string create_type_sql;
+	std::string create_default;
 	std::string comment;
 };
 
@@ -287,7 +291,9 @@ public:
 	PgCatalogItem *GetEntry(Context &context, PgTransaction &transaction, const std::string &name);
 	void Scan(Context &context, PgTransaction &transaction, const std::function<void(PgCatalogItem &)> &callback);
 	//! Loads an entry that the transaction has created or changed, replacing the cached one
-	PgCatalogItem *LoadModifiedEntry(Context &context, PgTransaction &transaction, const std::string &name);
+	//! `adjust`, when set, changes the info read from Postgres before the entry is built
+	PgCatalogItem *LoadModifiedEntry(Context &context, PgTransaction &transaction, const std::string &name,
+	                                 const std::function<void(PgTableInfo &)> &adjust = nullptr);
 	//! The transaction has changed or dropped an entry of Postgres without loading it again
 	void EntryModified(Context &context, PgTransaction &transaction, const std::string &name, bool dropped);
 	//! An entry was dropped by the transaction
@@ -324,7 +330,8 @@ private:
 	std::shared_ptr<PgCatalogItem> *FindEntryLocked(const std::string &name, std::string &entry_name);
 	bool InvalidateEntryLocked(const std::string &name);
 	//! Loads one entry from Postgres, replacing the cached one. Must be called with load_lock held
-	PgCatalogItem *ReloadEntry(Context &context, PgTransaction &transaction, const std::string &name);
+	PgCatalogItem *ReloadEntry(Context &context, PgTransaction &transaction, const std::string &name,
+	                           const std::function<void(PgTableInfo &)> &adjust = nullptr);
 	void VerifyEntry(Context &context, PgTransaction &transaction, const std::string &name);
 	void VerifyEntries(Context &context, PgTransaction &transaction);
 	bool SnapshotUnchanged(Context &context, idx_t query_number);

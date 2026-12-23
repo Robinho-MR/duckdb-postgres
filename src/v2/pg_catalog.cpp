@@ -1154,6 +1154,25 @@ static std::string QuotedDuckName(const std::string &catalog, const std::string 
 	return RenderQuotedIdentifier(catalog) + "." + RenderQuotedIdentifier(schema) + "." + RenderQuotedIdentifier(name);
 }
 
+//! The type of a column, or the aliased DuckDB type a table created in this database gave it when it has the same
+//! representation, e.g. JSON for a Postgres json column
+static LogicalType CreatedColumnType(Factory &factory, const PgColumnInfo &column) {
+	auto type = column.type.ToLogicalType(factory);
+	if (column.create_type_sql.empty()) {
+		return type;
+	}
+	try {
+		auto created = factory.ParseType(column.create_type_sql);
+		if (created != type && created.GetTypeId() == type.GetTypeId() && column.type.children.empty() &&
+		    column.type.enum_values.empty() && column.type.id != LogicalTypeId::DECIMAL) {
+			return created;
+		}
+	} catch (std::exception &) {
+		// e.g. the extension defining the alias is not loaded any more
+	}
+	return type;
+}
+
 std::shared_ptr<VirtualCatalogEntry> PgTableSet::BuildEntry(Context &context, const PgTableInfo &table_info,
                                                             bool as_view_table) {
 	auto &factory = context.GetFactory();
@@ -1174,9 +1193,13 @@ std::shared_ptr<VirtualCatalogEntry> PgTableSet::BuildEntry(Context &context, co
 	VirtualTableInfo info(as_view_table ? ViewTableName(table_info.name) : table_info.name);
 	for (idx_t i = 0; i < table_info.columns.size(); i++) {
 		auto &column = table_info.columns[i];
-		info.AddColumn(column.name, column.type.ToLogicalType(factory));
+		info.AddColumn(column.name, CreatedColumnType(factory, column));
 		if (column.not_null) {
 			info.SetColumnNotNull(i);
+		}
+		if (!column.create_default.empty()) {
+			info.SetColumnDefault(i, column.create_default);
+			info.SetColumnValue(i, VirtualTableInfo::ColumnValue::REMOTE_DEFAULT);
 		}
 		if (!column.comment.empty()) {
 			info.SetColumnComment(i, column.comment);
@@ -1603,7 +1626,8 @@ void PgTableSet::ReloadInvalidatedEntries(Context &context, PgTransaction &trans
 	}
 }
 
-PgCatalogItem *PgTableSet::ReloadEntry(Context &context, PgTransaction &transaction, const std::string &name) {
+PgCatalogItem *PgTableSet::ReloadEntry(Context &context, PgTransaction &transaction, const std::string &name,
+                                       const std::function<void(PgTableInfo &)> &adjust) {
 	auto mode = StalenessMode(context);
 	auto query = TableInfoQuery(context, name);
 	std::vector<PgTableInfo> infos;
@@ -1629,6 +1653,9 @@ PgCatalogItem *PgTableSet::ReloadEntry(Context &context, PgTransaction &transact
 			SetEntryLoaded(context, name, check);
 		}
 		return nullptr;
+	}
+	if (adjust) {
+		adjust(infos[0]);
 	}
 	auto item = BuildItem(context, infos[0]);
 	PgCatalogItem *result;
@@ -1680,12 +1707,13 @@ void PgTableSet::SetEntryModified(Context &context, PgTransaction &transaction, 
 	}
 }
 
-PgCatalogItem *PgTableSet::LoadModifiedEntry(Context &context, PgTransaction &transaction, const std::string &name) {
+PgCatalogItem *PgTableSet::LoadModifiedEntry(Context &context, PgTransaction &transaction, const std::string &name,
+                                             const std::function<void(PgTableInfo &)> &adjust) {
 	transaction.SetWritten();
 	PgCatalogItem *result;
 	{
 		std::lock_guard<std::mutex> guard(load_lock);
-		result = ReloadEntry(context, transaction, name);
+		result = ReloadEntry(context, transaction, name, adjust);
 	}
 	SetEntryModified(context, transaction, name, /*dropped=*/false);
 	return result;
@@ -1843,8 +1871,9 @@ static std::string QualifiedPgName(const std::string &schema, const std::string 
 }
 
 static VirtualCatalogEntry &FindCreatedEntry(Context &context, PgTransaction &transaction, PgSchema &schema,
-                                             const std::string &name) {
-	auto item = schema.GetTables()->LoadModifiedEntry(context, transaction, name);
+                                             const std::string &name,
+                                             const std::function<void(PgTableInfo &)> &adjust = nullptr) {
+	auto item = schema.GetTables()->LoadModifiedEntry(context, transaction, name, adjust);
 	if (!item) {
 		ThrowError(ErrorCode::CATALOG, "Postgres: the entry \"" + name + "\" was created but cannot be read");
 	}
@@ -1878,7 +1907,32 @@ VirtualTableEntry &PgSchema::CreateTable(TableCreateInput &input) {
 	}
 	sql += ")";
 	transaction.Execute(&context, sql);
-	auto &entry = FindCreatedEntry(context, transaction, *this, name);
+	// as the original, the entry keeps the DuckDB type aliases and defaults it was created with
+	std::vector<std::pair<std::string, std::string>> created_types;
+	std::vector<std::pair<std::string, std::string>> created_defaults;
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		auto column_name = std::string(input.GetColumnName(i));
+		created_types.emplace_back(column_name, input.GetColumnType(i).ToText());
+		auto default_value = input.GetColumnDefault(i);
+		if (default_value && !input.GetColumnGenerated(i)) {
+			created_defaults.emplace_back(column_name, std::string(*default_value));
+		}
+	}
+	auto adjust = [&](PgTableInfo &info) {
+		for (auto &column : info.columns) {
+			for (auto &created : created_types) {
+				if (column.pg_name == created.first) {
+					column.create_type_sql = created.second;
+				}
+			}
+			for (auto &created : created_defaults) {
+				if (column.pg_name == created.first && column.default_kind == 'd') {
+					column.create_default = created.second;
+				}
+			}
+		}
+	};
+	auto &entry = FindCreatedEntry(context, transaction, *this, name, adjust);
 	if (!dynamic_cast<PgTable *>(&entry)) {
 		ThrowError(ErrorCode::CATALOG, "Postgres: the table \"" + name + "\" was created as another kind of entry");
 	}
