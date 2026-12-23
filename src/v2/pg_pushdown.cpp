@@ -4973,9 +4973,7 @@ private:
 		if (relations.size() != start + 1 || !relations.back().info) {
 			Decline("a modification of something else than a table");
 		}
-		if (relations.back().info->is_view) {
-			Decline("a modification of a view");
-		}
+		// a modification of a view is sent too, as in the original: Postgres updates it or reports why it cannot
 		return relations.back();
 	}
 
