@@ -293,5 +293,7 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	catalog.SetOperatorPrefix("PG");
 	// Postgres checks the columns of an alteration, with its own messages, as in the original
 	catalog.SetValidatesAlterations(true);
+	// Postgres refuses a DROP of the other kind of entry, with its own message, as in the original
+	catalog.SetValidatesDropKinds(true);
 	extension.Register(catalog);
 }

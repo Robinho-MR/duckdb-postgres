@@ -2194,7 +2194,9 @@ VirtualViewEntry &PgSchema::CreateView(ViewCreateInput &input) {
 void PgSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
 	auto &transaction = GetPgTransaction(input);
 	auto &pg_table = table.Cast<PgTable>();
-	std::string sql = "DROP TABLE " + QualifiedPgName(pg_name, pg_table.GetInfo().name);
+	// the kind the statement names, as the original sends it: Postgres refuses DROP VIEW of a table
+	auto drop_view = input.GetRequestedKind() == TableDropInput::Kind::VIEW;
+	std::string sql = (drop_view ? "DROP VIEW " : "DROP TABLE ") + QualifiedPgName(pg_name, pg_table.GetInfo().name);
 	if (input.IsCascade()) {
 		sql += " CASCADE";
 	}
@@ -2209,7 +2211,10 @@ void PgSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
 
 void PgSchema::DropView(VirtualViewEntry &view, ViewDropInput &input) {
 	auto &transaction = GetPgTransaction(input);
-	std::string sql = "DROP VIEW " + QualifiedPgName(pg_name, std::string(view.GetName()));
+	// Postgres refuses DROP TABLE of a view
+	auto drop_table = input.GetRequestedKind() == ViewDropInput::Kind::TABLE;
+	std::string sql =
+	    (drop_table ? "DROP TABLE " : "DROP VIEW ") + QualifiedPgName(pg_name, std::string(view.GetName()));
 	if (input.IsCascade()) {
 		sql += " CASCADE";
 	}
