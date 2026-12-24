@@ -1,0 +1,131 @@
+# name: test/sql/storage/attach_rollback_cache.test
+# description: A transaction that is rolled back leaves no entry it created or dropped in the catalog cache
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rollback_cache_slow_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rollback_cache_ctas, rollback_cache_created, rollback_cache_altered, rollback_cache_dropped')
+
+# 100 seconds to read
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW rollback_cache_slow_view AS SELECT i, (pg_sleep(0.01) IS NULL)::INTEGER AS w FROM generate_series(1, 10000) i')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rollback_cache_altered (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rollback_cache_altered VALUES (1)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rollback_cache_dropped (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rollback_cache_dropped VALUES (2)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# an interrupted CREATE TABLE AS is rolled back, and can run again
+statement ok
+SET max_execution_time=300
+
+statement error
+CREATE TABLE s.rollback_cache_ctas AS SELECT * FROM s.rollback_cache_slow_view
+----
+Query exceeded maximum execution time
+
+statement error
+CREATE TABLE s.rollback_cache_ctas AS SELECT * FROM s.rollback_cache_slow_view
+----
+Query exceeded maximum execution time
+
+statement ok
+RESET max_execution_time
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT * FROM pg_tables WHERE tablename = ''rollback_cache_ctas''')
+----
+0
+
+# CREATE TABLE
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE s.rollback_cache_created (i INTEGER)
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE TABLE s.rollback_cache_created (i INTEGER)
+
+statement ok
+INSERT INTO s.rollback_cache_created VALUES (3)
+
+query I
+SELECT * FROM s.rollback_cache_created
+----
+3
+
+# ALTER TABLE
+statement ok
+SELECT * FROM s.rollback_cache_altered
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.rollback_cache_altered ADD COLUMN j INTEGER
+
+query II
+SELECT * FROM s.rollback_cache_altered
+----
+1	NULL
+
+statement ok
+ROLLBACK
+
+# as the original, the changed entry stays in the cache until Postgres reports the missing column
+statement error
+SELECT j FROM s.rollback_cache_altered
+----
+does not exist
+
+query I
+SELECT * FROM s.rollback_cache_altered
+----
+1
+
+# DROP TABLE
+statement ok
+SELECT * FROM s.rollback_cache_dropped
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.rollback_cache_dropped
+
+statement ok
+ROLLBACK
+
+query I
+SELECT * FROM s.rollback_cache_dropped
+----
+2
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW rollback_cache_slow_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rollback_cache_ctas, rollback_cache_created, rollback_cache_altered, rollback_cache_dropped')

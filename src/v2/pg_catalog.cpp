@@ -535,11 +535,17 @@ void PgTransaction::Commit(Context &context) {
 	} catch (...) {
 		// as the original: the connection goes back to the pool, whose reset reconnects it
 		connection = PgPooledConnection();
+		// the outcome is not known
+		InvalidateModifiedEntries();
 		throw;
 	}
 	// Postgres ends a failed transaction with a rollback and reports that in the command tag only
 	bool stream_cancelled = connection->ResetStreamCancelled();
-	if (stream_cancelled && pgutil::CIEquals(PQcmdStatus(result->res), "ROLLBACK")) {
+	bool rolled_back = pgutil::CIEquals(PQcmdStatus(result->res), "ROLLBACK");
+	if (rolled_back) {
+		InvalidateModifiedEntries();
+	}
+	if (stream_cancelled && rolled_back) {
 		ThrowError(ErrorCode::TRANSACTION, "the transaction was rolled back by the Postgres server: one of its "
 		                                   "queries was cancelled when the query was interrupted");
 	}
@@ -549,6 +555,7 @@ void PgTransaction::Commit(Context &context) {
 void PgTransaction::Rollback(Context &context) {
 	std::lock_guard<std::recursive_mutex> guard(connection_lock);
 	active_stream = nullptr;
+	InvalidateModifiedEntries();
 	if (!connection) {
 		return;
 	}
@@ -746,6 +753,25 @@ idx_t PgTransaction::ReconciledAt(PgTableSet &set, const std::string &name) {
 	std::lock_guard<std::mutex> guard(staleness_lock);
 	auto entry = reconciled.find(std::make_pair(&set, name));
 	return entry == reconciled.end() ? 0 : entry->second.checked_at;
+}
+
+void PgTransaction::AddModifiedEntry(const std::shared_ptr<PgTableSet> &set, const std::string &name) {
+	std::lock_guard<std::mutex> guard(modified_lock);
+	modified_entries.emplace_back(set, name);
+}
+
+void PgTransaction::InvalidateModifiedEntries() {
+	std::vector<std::pair<std::weak_ptr<PgTableSet>, std::string>> modified;
+	{
+		std::lock_guard<std::mutex> guard(modified_lock);
+		modified.swap(modified_entries);
+	}
+	for (auto &entry : modified) {
+		auto set = entry.first.lock();
+		if (set) {
+			set->InvalidateEntry(entry.second);
+		}
+	}
 }
 
 void PgTransaction::SetOwnChange(PgTableSet &set, const std::string &name) {
@@ -2032,6 +2058,7 @@ void PgTableSet::EntryModified(Context &context, PgTransaction &transaction, con
 
 void PgTableSet::DropEntry(Context &context, PgTransaction &transaction, const std::string &name) {
 	transaction.SetWritten();
+	transaction.AddModifiedEntry(schema.GetTables(), name);
 	{
 		std::lock_guard<std::mutex> guard(entry_lock);
 		entries.erase(name);
@@ -2180,6 +2207,8 @@ static VirtualCatalogEntry &FindCreatedEntry(Context &context, PgTransaction &tr
                                              const std::string &name,
                                              const std::function<void(PgTableInfo &)> &adjust = nullptr) {
 	auto item = schema.GetTables()->LoadModifiedEntry(context, transaction, name, adjust);
+	// a rollback removes the created entry from the cache; a changed one is kept, as the original does
+	transaction.AddModifiedEntry(schema.GetTables(), name);
 	if (!item) {
 		ThrowError(ErrorCode::CATALOG, "Postgres: the entry \"" + name + "\" was created but cannot be read");
 	}

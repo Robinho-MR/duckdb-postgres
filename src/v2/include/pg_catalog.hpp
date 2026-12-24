@@ -268,6 +268,8 @@ public:
 	idx_t ReconciledAt(PgTableSet &set, const std::string &name);
 	//! The entry was created, changed or dropped by this transaction: it is not checked until the transaction ends
 	void SetOwnChange(PgTableSet &set, const std::string &name);
+	//! The transaction has created or dropped the entry: a rollback removes it from the shared cache
+	void AddModifiedEntry(const std::shared_ptr<PgTableSet> &set, const std::string &name);
 
 	bool IsReadOnly() const {
 		return read_only;
@@ -282,6 +284,8 @@ private:
 	bool HasWritten(Context &context);
 	//! The Postgres transaction begins with the query the context runs
 	void SetStarted(Context *context);
+	//! After a rollback, the cache must not keep what the transaction has created or dropped
+	void InvalidateModifiedEntries();
 
 private:
 	PgDatabase &database;
@@ -310,6 +314,8 @@ private:
 	};
 	std::mutex staleness_lock;
 	std::map<std::pair<const PgTableSet *, std::string>, ReconciledEntry> reconciled;
+	std::mutex modified_lock;
+	std::vector<std::pair<std::weak_ptr<PgTableSet>, std::string>> modified_entries;
 };
 
 //! How the cached tables of a schema are checked for changes that were made in Postgres by someone else
