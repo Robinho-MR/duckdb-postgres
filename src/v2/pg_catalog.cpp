@@ -2804,8 +2804,10 @@ public:
 			temp_name = RandomName("update_data_");
 			std::string sql = "CREATE LOCAL TEMPORARY TABLE " + pgutil::WriteIdentifier(temp_name) + "(";
 			for (auto column : columns) {
-				sql += pgutil::WriteIdentifier(info.columns[column].pg_name) + " " + info.columns[column].pg_type_sql +
-				       ", ";
+				auto &col = info.columns[column];
+				// a text column gets VARCHAR, the type the original writes for it
+				bool is_text = col.pg_type_sql == "text" || col.pg_type_sql.rfind("character varying", 0) == 0;
+				sql += pgutil::WriteIdentifier(col.pg_name) + " " + (is_text ? "VARCHAR" : col.pg_type_sql) + ", ";
 			}
 			sql += "__page_id_string VARCHAR";
 			if (table_oid) {
