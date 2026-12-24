@@ -1,5 +1,7 @@
 #include "pg_scan.hpp"
 
+#include "pg_column_check.hpp"
+
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -84,6 +86,8 @@ struct PgScanGlobalState {
 	std::optional<idx_t> registered_query;
 	bool materialize_checked = false;
 	bool materialize = false;
+	//! PgTransaction::GetSerial of the transaction the scan runs in
+	uint64_t transaction_serial = 0;
 
 	std::pair<const PgDatabase *, idx_t> RegistryKey(idx_t query_id) const {
 		return std::make_pair(static_cast<const PgDatabase *>(database), query_id);
@@ -138,7 +142,15 @@ struct PgScanLocalState {
 	PGConnection *connection = nullptr;
 	bool on_transaction = false;
 	std::unique_ptr<PgResultStream> stream;
+	//! The query of the task, "sql" is the same query or a COPY of it
+	std::string query;
 	std::string sql;
+	//! COPY: the types of the columns were checked on the connection
+	bool types_described = false;
+	//! A plain query: the types of the result have to be checked before its first row is read
+	bool check_result = false;
+	//! The first data of the stream was not read yet
+	bool first_fetch = false;
 	bool has_task = false;
 	bool exec = false;
 	bool finished = false;
@@ -242,6 +254,7 @@ void BuildSelectList(const PgScanBindData &bind, PgScanGlobalState &gstate, bool
 	gstate.select_list = std::move(result);
 }
 
+//! The query of a task, without the COPY
 std::string BuildQuery(const PgScanBindData &bind, const PgScanGlobalState &gstate, bool ctid_range, idx_t task_min,
                        idx_t task_max) {
 	std::string filter;
@@ -266,10 +279,16 @@ std::string BuildQuery(const PgScanBindData &bind, const PgScanGlobalState &gsta
 		query = "SELECT " + gstate.select_list + " FROM " + pgutil::WriteIdentifier(bind.schema_name) + "." +
 		        pgutil::WriteIdentifier(bind.table_name) + " " + filter;
 	}
-	if (!(bind.use_text_protocol || bind.query_mode == PgQueryMode::PLAIN_QUERY_BINARY)) {
-		query = "COPY (" + query + ") TO STDOUT (FORMAT \"binary\");";
-	}
 	return query;
+}
+
+bool UsesCopy(const PgScanBindData &bind) {
+	return !(bind.use_text_protocol || bind.query_mode == PgQueryMode::PLAIN_QUERY_BINARY);
+}
+
+void SetTaskQuery(const PgScanBindData &bind, PgScanLocalState &lstate, std::string query) {
+	lstate.sql = UsesCopy(bind) ? "COPY (" + query + ") TO STDOUT (FORMAT \"binary\");" : query;
+	lstate.query = std::move(query);
 }
 
 //! Gives the local state its next ctid range (or the whole table), false when there is none left
@@ -283,7 +302,7 @@ bool NextTask(const PgScanBindData &bind, PgScanGlobalState &gstate, PgScanLocal
 		}
 		gstate.single_task_taken = true;
 		lstate.batch_idx = gstate.batch_idx++;
-		lstate.sql = BuildQuery(bind, gstate, false, 0, POSTGRES_TID_MAX);
+		SetTaskQuery(bind, lstate, BuildQuery(bind, gstate, false, 0, POSTGRES_TID_MAX));
 		return true;
 	}
 	if (gstate.page_idx >= bind.pages_approx) {
@@ -295,7 +314,7 @@ bool NextTask(const PgScanBindData &bind, PgScanGlobalState &gstate, PgScanLocal
 		// relpages is an estimate: the last task reads to the end
 		page_max = POSTGRES_TID_MAX;
 	}
-	lstate.sql = BuildQuery(bind, gstate, true, gstate.page_idx, page_max);
+	SetTaskQuery(bind, lstate, BuildQuery(bind, gstate, true, gstate.page_idx, page_max));
 	gstate.page_idx = page_max;
 	return true;
 }
@@ -327,6 +346,25 @@ void ConnectWorker(Context &context, PgScanGlobalState &gstate, PgScanLocalState
 		connection.Execute(&context, "SET idle_in_transaction_session_timeout=" + std::to_string(*idle_timeout));
 	}
 	lstate.connection = &lstate.worker_connection.GetConnection();
+}
+
+//! COPY: describes the columns the scan reads on the connection of the local state and compares their types
+void DescribeColumns(Context &context, const PgScanBindData &bind, PgScanGlobalState &gstate,
+                     PgScanLocalState &lstate) {
+	if (bind.table_name.empty() && bind.bind_transaction == gstate.transaction_serial) {
+		// the transaction that has described the query keeps its tables locked
+		return;
+	}
+	PGConnection *connection = lstate.connection;
+	std::unique_lock<std::recursive_mutex> guard;
+	if (lstate.on_transaction && lstate.transaction) {
+		guard = lstate.transaction->LockConnection(&context, connection);
+	}
+	if (!bind.table_name.empty()) {
+		PgColumnCheck::DescribeTable(context, *connection, bind, gstate.column_ids);
+	} else {
+		PgColumnCheck::DescribeQuery(context, *connection, bind, gstate.column_ids, lstate.query);
+	}
 }
 
 struct PgScanGlobalHolder {
@@ -372,6 +410,9 @@ void PostgresScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	}
 	for (auto &query : bind.preliminary_queries) {
 		connection->Execute(&context, query);
+	}
+	if (bind.check_column_types && bind.table_name.empty()) {
+		gstate->transaction_serial = PgDatabase::GetTransaction(context, bind.database_name, false).GetSerial();
 	}
 	bool copy = !(bind.use_text_protocol || bind.query_mode == PgQueryMode::PLAIN_QUERY_BINARY);
 	auto &statement = bind.prepared_statement;
@@ -529,17 +570,33 @@ void PostgresScanExec(TableFunction::ExecInput &input) {
 			}
 		}
 		if (!lstate.exec) {
+			if (copy && bind.check_column_types && !lstate.types_described) {
+				// the data has no types, the results of plain queries are checked when they are read. Every
+				// connection of the scan runs its own transaction and has to do this once
+				DescribeColumns(context, bind, gstate, lstate);
+				lstate.types_described = true;
+			}
 			lstate.stream = std::make_unique<PgResultStream>(*lstate.connection,
 			                                                 lstate.on_transaction ? lstate.transaction : nullptr, copy,
 			                                                 bind.use_text_protocol ? 0 : 1);
 			lstate.stream->SetParams(&bind.params);
 			lstate.stream->SetPreparedStatement(bind.prepared_statement);
 			lstate.stream->SetCloseOnDestroy(gstate.own_connection_pinned && !lstate.on_transaction);
-			lstate.stream->Begin(&context, lstate.sql);
-			if (gstate.ShouldMaterialize()) {
-				// another scan of the database runs in the query: the rows are read whole into the buffer manager
-				lstate.stream->Detach(&context);
+			{
+				// Postgres reports an error when it cannot apply an operator or a cast of the query to a column:
+				// its type has probably changed, the table is removed from the cache
+				std::optional<TypeErrorScope> type_errors;
+				if (bind.check_column_types && !bind.table_name.empty()) {
+					type_errors.emplace(*lstate.connection);
+				}
+				lstate.stream->Begin(&context, lstate.sql);
+				if (gstate.ShouldMaterialize()) {
+					// another scan of the database runs in the query: the rows are read whole into the buffer manager
+					lstate.stream->Detach(&context);
+				}
 			}
+			lstate.check_result = bind.check_column_types && !copy;
+			lstate.first_fetch = bind.check_column_types && !bind.table_name.empty();
 			lstate.exec = true;
 			lstate.header_read = false;
 			lstate.chunk.reset();
@@ -555,7 +612,15 @@ void PostgresScanExec(TableFunction::ExecInput &input) {
 				if (!parser.Ready()) {
 					const char *data;
 					idx_t size;
-					if (!lstate.stream->NextCopyRow(&context, data, size)) {
+					bool has_data;
+					if (lstate.first_fetch) {
+						TypeErrorScope type_errors(*lstate.connection);
+						has_data = lstate.stream->NextCopyRow(&context, data, size);
+						lstate.first_fetch = false;
+					} else {
+						has_data = lstate.stream->NextCopyRow(&context, data, size);
+					}
+					if (!has_data) {
 						task_done = true;
 						break;
 					}
@@ -574,11 +639,22 @@ void PostgresScanExec(TableFunction::ExecInput &input) {
 		} else {
 			while (row < capacity) {
 				if (!lstate.chunk || lstate.chunk_row >= lstate.chunk->Count()) {
-					lstate.chunk = lstate.stream->NextChunk(&context);
+					if (lstate.first_fetch) {
+						TypeErrorScope type_errors(*lstate.connection);
+						lstate.chunk = lstate.stream->NextChunk(&context);
+						lstate.first_fetch = false;
+					} else {
+						lstate.chunk = lstate.stream->NextChunk(&context);
+					}
 					lstate.chunk_row = 0;
 					if (!lstate.chunk) {
 						task_done = true;
 						break;
+					}
+					if (lstate.check_result) {
+						PgColumnCheck::VerifyScanResult(context, bind, gstate.column_ids, lstate.chunk->res,
+						                                bind.use_text_protocol);
+						lstate.check_result = false;
 					}
 				}
 				ReadPlainRows(factory, bind, lstate, *lstate.chunk, lstate.chunk_row, sinks, row, capacity);

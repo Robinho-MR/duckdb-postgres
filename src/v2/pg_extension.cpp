@@ -234,6 +234,12 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	          "Whether or not to push down whole queries into Postgres for newly attached databases");
 	AddOption(extension, factory, "pg_enable_filter_pushdown", "BOOLEAN", boolean(true),
 	          "Whether or not to use filter pushdown");
+	AddOption(extension, factory, "pg_check_column_types", "BOOLEAN", boolean(true),
+	          "Whether or not to check that the types of the columns that a query reads from or writes to Postgres "
+	          "tables were not changed since the tables were loaded into the catalog. The query fails when they were, "
+	          "instead of returning or storing wrong values. Scans that use the binary COPY protocol take one "
+	          "additional round trip for each connection, INSERT and UPDATE statements that are not pushed down take "
+	          "one");
 	AddOption(extension, factory, "pg_null_byte_replacement", "VARCHAR", null("VARCHAR"),
 	          "When writing NULL bytes to Postgres, replace them with the given character",
 	          ValidateNullByteReplacement);

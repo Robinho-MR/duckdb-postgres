@@ -107,6 +107,18 @@ struct PgPreparedStatement {
 	static std::string GenerateName();
 };
 
+//! A statement that is parsed and described, see PGConnection::PrepareAndDescribe
+struct PgDescribeCommand {
+	PgDescribeCommand(std::string name_p, std::string sql_p) : name(std::move(name_p)), sql(std::move(sql_p)) {
+	}
+
+	//! Empty for the unnamed statement
+	std::string name;
+	std::string sql;
+	std::unique_ptr<PGResult> prepare_result;
+	std::unique_ptr<PGResult> describe_result;
+};
+
 class PGConnection {
 public:
 	//! Connects to the server, the error names the attach path (the connection string can hold a password)
@@ -122,6 +134,17 @@ public:
 	//! Counts the errors of the connection that say a table or a column does not exist (sqlstate 42P01, 42703)
 	void SetStaleCatalogErrors(std::shared_ptr<std::atomic<uint64_t>> counter) {
 		stale_catalog_errors = std::move(counter);
+	}
+	//! Counts an error that a stale catalog cache has caused, e.g. a column whose type was changed
+	void CountStaleCatalogError() {
+		if (stale_catalog_errors) {
+			++*stale_catalog_errors;
+		}
+	}
+	//! While set, the errors of Postgres that say an operator or a cast cannot be applied (the type of a column has
+	//! probably changed) are counted as errors a stale catalog cache can cause, see TypeErrorScope
+	void SetCountTypeErrors(bool value) {
+		count_type_errors = value;
 	}
 
 	//! Runs a query (or several), throws on an error
@@ -144,6 +167,14 @@ public:
 	//! columns. A named statement that was prepared is closed again when the description fails
 	std::unique_ptr<PGResult> Describe(Context *context, const std::string &query,
 	                                   const std::string &statement_name = std::string());
+	//! Parses and describes the statements. They are sent behind a single Sync, in libpq pipeline mode: one round trip,
+	//! where Describe takes two for every statement. When the connection cannot enter pipeline mode they are sent one
+	//! by one. The results are stored in the commands (NULL or an error when a statement has failed, the ones after it
+	//! are not executed), the connection has left pipeline mode.
+	void PrepareAndDescribe(Context *context, std::vector<PgDescribeCommand> &commands);
+	//! Throws the error of a result that the caller owns (it is not cleared), counting the errors a stale catalog
+	//! cache can cause
+	[[noreturn]] void ThrowOwnedResultError(PGresult *result, ErrorCode code, const std::string &prefix);
 	//! Closes a named statement prepared on this connection. The rest of a result that is not read is discarded first
 	void ClosePrepared(const std::string &statement_name);
 	//! Changes when the prepared statements of the session are dropped (DISCARD ALL, a reconnect)
@@ -211,6 +242,8 @@ private:
 	PGresult *GetLastResult(Context *context);
 	void DiscardResults(WaitState &state);
 	void PrepareForCommand(Context *context);
+	//! Returns false, having sent nothing, if the connection cannot enter pipeline mode
+	bool PipelinePrepareAndDescribe(Context *context, std::vector<PgDescribeCommand> &commands);
 	PGresult *PQExecute(Context *context, const std::string &query, bool interruptible = true);
 	void FlushOutput(Context *context);
 	[[noreturn]] void ThrowCopyError(Context *context);
@@ -220,11 +253,28 @@ private:
 
 private:
 	std::shared_ptr<std::atomic<uint64_t>> stale_catalog_errors;
+	std::atomic<bool> count_type_errors {false};
 	std::mutex connection_lock;
 	PGconn *connection = nullptr;
 	bool stream_active = false;
 	bool stream_cancelled = false;
 	std::atomic<uint64_t> session_id;
+};
+
+//! Counts the type errors of the queries of a table that run on the connection while the scope exists
+class TypeErrorScope {
+public:
+	explicit TypeErrorScope(PGConnection &connection) : connection(connection) {
+		connection.SetCountTypeErrors(true);
+	}
+	~TypeErrorScope() {
+		connection.SetCountTypeErrors(false);
+	}
+	TypeErrorScope(const TypeErrorScope &) = delete;
+	TypeErrorScope &operator=(const TypeErrorScope &) = delete;
+
+private:
+	PGConnection &connection;
 };
 
 } // namespace postgres_scanner

@@ -27,6 +27,7 @@ endif()
 set(POSTGRES_SCANNER_EXTENSION_FILES
     src/v2/pg_binary.cpp
     src/v2/pg_catalog.cpp
+    src/v2/pg_column_check.cpp
     src/v2/pg_common.cpp
     src/v2/pg_connection.cpp
     src/v2/pg_ducklake.cpp

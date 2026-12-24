@@ -28,6 +28,15 @@ struct PgScanBindData {
 	std::vector<PgType> types;
 	//! The Postgres type of each column of a table
 	std::vector<std::string> pg_type_names;
+	//! The types of the columns within Postgres when the table was loaded, or when the query was described
+	std::vector<PgColumnType> column_types;
+	//! Check that the types of the columns have not changed since the table was loaded / the query was bound, see
+	//! pg_column_check.hpp
+	bool check_column_types = false;
+	bool redshift = false;
+	//! postgres_query: the transaction that has described the query (PgTransaction::GetSerial). The tables of the
+	//! query stay locked until its end, only a prepared statement can find other types: it is executed in later ones
+	uint64_t bind_transaction = 0;
 	//! The index of the tableoid virtual column, when the table has one
 	bool has_table_oid = false;
 	idx_t pages_approx = 0;
@@ -55,6 +64,9 @@ struct PgScanBindData {
 	//! Sets the pages of a table, which decide whether it is read in ctid ranges
 	void SetTablePages(Context &context, const PgDatabase &database, int64_t approx_num_pages, bool parallel);
 };
+
+//! The bind data of a scan of a table: its columns, their types and the settings of the context
+void FillTableBindData(Context &context, PgDatabase &database, const PgTableInfo &info, PgScanBindData &bind);
 
 //! The scan function of the tables of the attached databases, and of postgres_query
 void PostgresScanInitGlobal(TableFunction::InitGlobalInput &input);

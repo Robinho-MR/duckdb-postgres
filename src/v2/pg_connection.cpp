@@ -177,8 +177,13 @@ static std::map<std::string, std::string> ErrorInfo(PGresult *result) {
 
 std::string PGConnection::ErrorMessage(PGresult *result) {
 	auto state = result ? PQresultErrorField(result, PG_DIAG_SQLSTATE) : nullptr;
-	if (state && stale_catalog_errors && (std::string(state) == "42P01" || std::string(state) == "42703")) {
-		++*stale_catalog_errors;
+	if (state && stale_catalog_errors) {
+		std::string sqlstate(state);
+		// undefined_function (an operator), datatype_mismatch, cannot_coerce, invalid_text_representation
+		bool type_error = sqlstate == "42883" || sqlstate == "42804" || sqlstate == "42846" || sqlstate == "22P02";
+		if (sqlstate == "42P01" || sqlstate == "42703" || (count_type_errors && type_error)) {
+			++*stale_catalog_errors;
+		}
 	}
 	return GetErrorMessage(result, connection);
 }
@@ -190,6 +195,10 @@ void PGConnection::ThrowResultError(PGresult *result, const std::string &prefix)
 		PQclear(result);
 	}
 	ThrowError(ErrorCode::INVALID, message, info);
+}
+
+void PGConnection::ThrowOwnedResultError(PGresult *result, ErrorCode code, const std::string &prefix) {
+	ThrowError(code, prefix + ErrorMessage(result), ErrorInfo(result));
 }
 
 static int64_t CurrentTimeMillis() {
@@ -765,6 +774,124 @@ std::unique_ptr<PGResult> PGConnection::Describe(Context *context, const std::st
 		ThrowResultError(result, "Failed to describe prepared statement: ");
 	}
 	return std::make_unique<PGResult>(result);
+}
+
+void PGConnection::PrepareAndDescribe(Context *context, std::vector<PgDescribeCommand> &commands) {
+	for (auto &command : commands) {
+		PrintQuery("PREPARE " + (command.name.empty() ? std::string("<unnamed>") : command.name) + ": " + command.sql);
+	}
+	if (PipelinePrepareAndDescribe(context, commands)) {
+		return;
+	}
+	// one round trip for each Parse and each Describe. Unlike the pipeline, this holds the lock of the connection
+	// for each request only, and closes a named statement itself when the wait for it is interrupted
+	for (auto &command : commands) {
+		auto name = command.name.c_str();
+		{
+			std::lock_guard<std::mutex> guard(connection_lock);
+			PrepareForCommand(context);
+			try {
+				auto result =
+				    PQsendPrepare(GetConn(), name, command.sql.c_str(), 0, nullptr) ? GetLastResult(context) : nullptr;
+				command.prepare_result = std::make_unique<PGResult>(result);
+			} catch (...) {
+				if (connection && !command.name.empty()) {
+					PGResult close_result(PQclosePrepared(connection, name));
+				}
+				throw;
+			}
+		}
+		if (PQresultStatus(command.prepare_result->res) != PGRES_COMMAND_OK) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(connection_lock);
+		PrepareForCommand(context);
+		try {
+			auto result = PQsendDescribePrepared(GetConn(), name) ? GetLastResult(context) : nullptr;
+			command.describe_result = std::make_unique<PGResult>(result);
+		} catch (...) {
+			if (connection && !command.name.empty()) {
+				PGResult close_result(PQclosePrepared(connection, name));
+			}
+			throw;
+		}
+	}
+}
+
+bool PGConnection::PipelinePrepareAndDescribe(Context *context, std::vector<PgDescribeCommand> &commands) {
+	std::lock_guard<std::mutex> guard(connection_lock);
+	PrepareForCommand(context);
+	PGconn *conn = GetConn();
+	if (!PQenterPipelineMode(conn)) {
+		return false;
+	}
+
+	for (auto &command : commands) {
+		if (!PQsendPrepare(conn, command.name.c_str(), command.sql.c_str(), 0, nullptr) ||
+		    !PQsendDescribePrepared(conn, command.name.c_str())) {
+			break;
+		}
+	}
+
+	// end with a Sync even if a command could not be queued, so the results can be read up to it and the pipeline
+	// left. A missing result is reported as the error of the Parse or the Describe
+	bool sent = PQpipelineSync(conn);
+	// read up to the synchronization point: each command's results end with a NULL. If a Parse fails, the commands
+	// after it report PGRES_PIPELINE_ABORTED. When the query of the context is interrupted, the cancel request is
+	// sent and the results are still read up to the synchronization point (the Parse can wait for a lock)
+	WaitState state(context);
+	bool synced = false;
+	idx_t result_index = 0;
+	bool has_result = false;
+	while (sent && WaitForResult(state) && PQstatus(conn) == CONNECTION_OK) {
+		PGresult *res = PQgetResult(conn);
+		if (!res) {
+			if (!has_result) {
+				// nothing left to read, do not wait for results that will not come
+				break;
+			}
+			result_index++;
+			has_result = false;
+			continue;
+		}
+		auto result = std::make_unique<PGResult>(res);
+		if (PQresultStatus(res) == PGRES_PIPELINE_SYNC) {
+			synced = true;
+			break;
+		}
+		has_result = true;
+		if (result_index / 2 >= commands.size()) {
+			continue;
+		}
+		// the Parse and the Describe of each statement
+		auto &command = commands[result_index / 2];
+		auto &target = result_index % 2 == 0 ? command.prepare_result : command.describe_result;
+		if (!target) {
+			target = std::move(result);
+		}
+	}
+
+	if (!connection || !synced || !PQexitPipelineMode(conn) || state.cancelled) {
+		// the results are incomplete and the connection is broken: report its error. A connection that is still in
+		// pipeline mode fails every further query, so it is never used as if nothing happened, and the pool
+		// resets it when it is returned
+		for (auto &command : commands) {
+			command.prepare_result.reset();
+			command.describe_result.reset();
+		}
+	}
+	if (state.cancelled) {
+		if (connection && PQpipelineStatus(connection) == PQ_PIPELINE_OFF) {
+			// a named statement that was prepared before the cancel request arrived is not closed by anyone else
+			for (auto &command : commands) {
+				if (!command.name.empty()) {
+					PGResult close_result(PQclosePrepared(connection, command.name.c_str()));
+				}
+			}
+		}
+		ThrowInterrupted(state);
+	}
+	return true;
 }
 
 void PGConnection::ClosePrepared(const std::string &statement_name) {

@@ -84,12 +84,24 @@ struct PgTypeData {
 	bool redshift = false;
 };
 
+//! The type of a table column within Postgres (pg_attribute), as it was when the table was loaded into the catalog
+struct PgColumnType {
+	//! 0 if not known: the table was loaded from the information_schema, or it is a Redshift late-binding view
+	uint32_t oid = 0;
+	int64_t type_modifier = -1;
+};
+
 //! Finds a custom type (enum or composite) of a schema, nothing if there is none
 using PgCustomTypeLookup = std::function<const PgType *(const std::string &schema, const std::string &name)>;
 
 PgType PostgresTypeToDuckDB(const PgTypeConfig &config, const PgTypeData &type_info, const PgCustomTypeLookup &lookup);
 //! The type of a column of a query result, from its OID
 PgType PostgresOidToDuckDB(const PgTypeConfig &config, uint32_t oid, int typmod);
+
+//! Whether the values of a column that Postgres describes as "described" are read correctly by a scan that was bound
+//! with the type of the column when the table was loaded ("expected"), and the type it was mapped to
+bool ColumnTypeMatches(bool redshift, const PgTypeConfig &config, const PgColumnType &described,
+                       const PgColumnType &expected, const PgType &expected_type);
 
 //! The Postgres type of a DuckDB type for CREATE TABLE and casts, e.g. "BIGINT" or "VARCHAR[]"
 std::string DuckDBTypeToPostgres(const LogicalType &type);

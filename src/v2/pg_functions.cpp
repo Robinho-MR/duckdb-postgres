@@ -1,3 +1,4 @@
+#include "pg_column_check.hpp"
 #include "pg_scan.hpp"
 #include "pg_writer.hpp"
 
@@ -137,6 +138,44 @@ struct PinnedConnectionHolder {
 	}
 };
 
+//! Prepares and describes the query together with the statements that check the columns it was written for: one
+//! round trip. The checked columns come first, when their types have changed the query itself can be invalid
+std::unique_ptr<PGResult> DescribeWithCheck(Context &context, PGConnection &connection, const PgColumnCheck &check,
+                                            const std::string &sql,
+                                            const std::shared_ptr<PgPreparedStatement> &statement) {
+	auto commands = check.GetCommands();
+	auto name = statement ? statement->name : std::string();
+	commands.emplace_back(name, sql);
+	connection.PrepareAndDescribe(&context, commands);
+	auto &command = commands.back();
+	bool prepared = command.prepare_result && PQresultStatus(command.prepare_result->res) == PGRES_COMMAND_OK;
+	auto close_statement = [&]() {
+		if (prepared && !name.empty()) {
+			try {
+				connection.ClosePrepared(name);
+			} catch (...) {
+				// the statement is dropped with the session at the latest
+			}
+		}
+	};
+	try {
+		check.Verify(context, connection, commands);
+	} catch (...) {
+		close_statement();
+		throw;
+	}
+	if (!prepared) {
+		connection.ThrowOwnedResultError(command.prepare_result ? command.prepare_result->res : nullptr,
+		                                 ErrorCode::INVALID, "Failed to prepare query: ");
+	}
+	if (!command.describe_result || PQresultStatus(command.describe_result->res) != PGRES_COMMAND_OK) {
+		close_statement();
+		connection.ThrowOwnedResultError(command.describe_result ? command.describe_result->res : nullptr,
+		                                 ErrorCode::INVALID, "Failed to describe prepared statement: ");
+	}
+	return std::move(command.describe_result);
+}
+
 void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 	const char *function_name = execute ? "postgres_execute" : "postgres_query";
 	auto &context = input.GetContext();
@@ -220,6 +259,14 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 	bind.use_text_protocol =
 	    mode == PgQueryMode::AUTO ? database->UseTextProtocol(context) : mode == PgQueryMode::PLAIN_QUERY_TEXT;
 	bind.type_config = PgTypeConfig::FromContext(context);
+	bind.check_column_types = PgColumnCheck::IsEnabled(context);
+	bind.redshift = database->GetVersion().type_v == PostgresInstanceType::REDSHIFT;
+	bind.bind_transaction = PgDatabase::GetTransaction(context, bind.database_name, false).GetSerial();
+	// the columns that a query that is pushed down was written for
+	std::shared_ptr<PgColumnCheck> column_check;
+	if (bind.pinned_connection_id == 0 && bind.use_transaction) {
+		column_check = PgDatabase::GetTransaction(context, bind.database_name, false).TakeColumnCheck(bind.sql);
+	}
 
 	// as in the original, the query is prepared: a query of more than one statement fails to prepare
 	bool command = !prepare;
@@ -254,7 +301,9 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 			statement->connection = connection;
 			statement->session_id = connection->GetSessionId();
 		}
-		auto description = connection->Describe(&context, bind.sql, statement ? statement->name : std::string());
+		auto description = column_check
+		                       ? DescribeWithCheck(context, *connection, *column_check, bind.sql, statement)
+		                       : connection->Describe(&context, bind.sql, statement ? statement->name : std::string());
 		// the statement is closed when the bind fails after it was prepared
 		struct CloseOnFailure {
 			std::shared_ptr<PgPreparedStatement> statement;
@@ -297,6 +346,10 @@ void PostgresQueryBind(TableFunction::BindInput &input, bool execute) {
 			std::string name = name_ptr ? name_ptr : "unnamed";
 			bind.names.push_back(name);
 			bind.types.push_back(std::move(type));
+			PgColumnType column_type;
+			column_type.oid = PQftype(description->res, c);
+			column_type.type_modifier = PQfmod(description->res, c);
+			bind.column_types.push_back(column_type);
 		}
 	}
 	if (command) {

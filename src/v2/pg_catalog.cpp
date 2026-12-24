@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <set>
 
+#include "pg_column_check.hpp"
 #include "pg_scan.hpp"
 #include "pg_writer.hpp"
 
@@ -485,7 +486,33 @@ void PgResultStream::Detach(Context *context) {
 //===--------------------------------------------------------------------===//
 // Transaction
 //===--------------------------------------------------------------------===//
-PgTransaction::PgTransaction(PgDatabase &database, bool read_only) : database(database), read_only(read_only) {
+static uint64_t NextTransactionSerial() {
+	static std::atomic<uint64_t> next_serial {0};
+	return ++next_serial;
+}
+
+PgTransaction::PgTransaction(PgDatabase &database, bool read_only)
+    : database(database), read_only(read_only), serial(NextTransactionSerial()) {
+}
+
+void PgTransaction::SetColumnCheck(const std::string &sql, std::shared_ptr<PgColumnCheck> check) {
+	std::lock_guard<std::mutex> guard(column_checks_lock);
+	if (!check || check->Empty()) {
+		column_checks.erase(sql);
+		return;
+	}
+	column_checks[sql] = std::move(check);
+}
+
+std::shared_ptr<PgColumnCheck> PgTransaction::TakeColumnCheck(const std::string &sql) {
+	std::lock_guard<std::mutex> guard(column_checks_lock);
+	auto entry = column_checks.find(sql);
+	if (entry == column_checks.end()) {
+		return nullptr;
+	}
+	auto check = std::move(entry->second);
+	column_checks.erase(entry);
+	return check;
 }
 
 PgTransaction::~PgTransaction() {
@@ -860,6 +887,18 @@ void PgDatabase::InvalidateSchemaNames() {
 	schemas_loaded = false;
 }
 
+bool PgDatabase::CheckColumnTypes(Context &context) const {
+	if (version.type_v == PostgresInstanceType::UNKNOWN) {
+		// other compatible databases can describe a column with another type than their catalog has
+		return false;
+	}
+	if (BooleanSetting(context, "pg_use_information_schema_introspection", false)) {
+		// the types are only known by their SQL names, without the modifiers
+		return false;
+	}
+	return PgColumnCheck::IsEnabled(context);
+}
+
 void PgDatabase::ClearCache() {
 	std::vector<std::shared_ptr<PgTableSet>> sets;
 	{
@@ -1027,6 +1066,8 @@ struct PgLookupState final : public ContextState {
 		std::shared_ptr<std::atomic<uint64_t>> errors;
 		//! The value of errors at the lookup
 		uint64_t errors_at = 0;
+		//! The entry is removed whenever the query fails: the type of one of its columns was changed
+		bool forced = false;
 	};
 
 	std::mutex lock;
@@ -1041,6 +1082,18 @@ struct PgLookupState final : public ContextState {
 			}
 		}
 		lookups.push_back(Lookup {set, name, errors, errors->load()});
+	}
+
+	void AddForced(const std::shared_ptr<PgTableSet> &set, const std::string &name,
+	               const std::shared_ptr<std::atomic<uint64_t>> &errors) {
+		std::lock_guard<std::mutex> guard(lock);
+		for (auto &lookup : lookups) {
+			if (lookup.name == name && lookup.set.lock() == set) {
+				lookup.forced = true;
+				return;
+			}
+		}
+		lookups.push_back(Lookup {set, name, errors, errors->load(), true});
 	}
 
 	void OnQueryEnd(Context &, std::optional<std::string_view> error) override {
@@ -1058,7 +1111,7 @@ struct PgLookupState final : public ContextState {
 				auto set = lookup.set.lock();
 				// the count is the one of the pool: an error of another connection also removes the entry, which is
 				// loaded again once more than needed
-				if (set && lookup.errors->load() != lookup.errors_at) {
+				if (set && (lookup.forced || lookup.errors->load() != lookup.errors_at)) {
 					set->InvalidateEntry(lookup.name);
 				}
 			}
@@ -1077,6 +1130,24 @@ std::string TerminateQuery(std::string query) {
 }
 
 } // namespace
+
+void PgDatabase::MarkTableChanged(Context &context, const std::string &schema, const std::string &table) {
+	auto &errors = pool->GetStaleCatalogErrors();
+	// the other tables the query has looked up are removed too, as for a table that Postgres does not know
+	++*errors;
+	std::shared_ptr<PgTableSet> set;
+	{
+		std::lock_guard<std::mutex> guard(schema_lock);
+		auto entry = schemas.find(schema);
+		if (entry == schemas.end() || !entry->second) {
+			return;
+		}
+		set = entry->second->GetTables();
+	}
+	auto &state = context.GetOrCreateState<PgLookupState>(
+	    LOOKUP_STATE_KEY, [](Context &) { return std::unique_ptr<PgLookupState>(new PgLookupState()); });
+	state.AddForced(set, table, errors);
+}
 
 bool PgCaseInsensitiveLess::operator()(const std::string &a, const std::string &b) const {
 	return pgutil::Lower(a) < pgutil::Lower(b);
@@ -1227,7 +1298,7 @@ std::string PgTableSet::TableInfoQuery(Context &context, const std::string &tabl
 		query = R"(
 SELECT c.table_name, CASE WHEN t.table_type = 'VIEW' THEN 'v' ELSE 'r' END, 0, column_name, data_type, data_type,
     -1, 0, ordinal_position, is_nullable = 'NO', c.table_schema, NULL, NULL,
-    CASE WHEN column_default IS NOT NULL THEN 'd' END, NULL, NULL, NULL, NULL
+    CASE WHEN column_default IS NOT NULL THEN 'd' END, NULL, NULL, NULL, NULL, NULL
 FROM information_schema.columns c
 JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name
 WHERE c.table_schema = ${SCHEMA}${CONDITION}
@@ -1239,7 +1310,7 @@ ORDER BY c.table_name, ordinal_position;
 		query = R"(
 SELECT relname, relkind, relpages, attname, format_type(atttypid, atttypmod), pg_type.typname, atttypmod,
     pg_attribute.attndims, attnum, attnotnull, type_ns.nspname, col_desc.description, tbl_desc.description,
-    ${COLUMN_DEFAULT}, (relkind = 'p' OR relhassubclass), NULL::oid, NULL::text, NULL::text
+    ${COLUMN_DEFAULT}, (relkind = 'p' OR relhassubclass), NULL::oid, NULL::text, NULL::text, atttypid
 FROM pg_class
 JOIN pg_namespace ON relnamespace = pg_namespace.oid
 JOIN pg_attribute ON pg_class.oid = pg_attribute.attrelid
@@ -1253,7 +1324,7 @@ WHERE attnum > 0 AND NOT attisdropped AND relkind IN ('r', 'v', 'm', 'f', 'p')
     AND pg_namespace.nspname IN (${SCHEMA})${CONDITION}
 UNION ALL
 SELECT relname, relkind, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-    pg_constraint.oid, contype::text, conkey::text
+    pg_constraint.oid, contype::text, conkey::text, NULL::oid
 FROM pg_class
 JOIN pg_namespace ON relnamespace = pg_namespace.oid
 JOIN pg_constraint ON pg_class.oid = pg_constraint.conrelid
@@ -1353,6 +1424,10 @@ std::vector<PgTableInfo> PgTableSet::ParseTables(Context &context, PgTransaction
 		}
 		type_data.redshift = database.GetVersion().type_v == PostgresInstanceType::REDSHIFT;
 		column.type = PostgresTypeToDuckDB(config, type_data, lookup);
+		if (result.ColumnCount() > 18 && !result.IsNull(row, 18)) {
+			column.pg_column_type.oid = static_cast<uint32_t>(result.GetInt64(row, 18));
+		}
+		column.pg_column_type.type_modifier = type_data.type_modifier;
 		column.not_null = result.GetBool(row, 9);
 		if (!result.IsNull(row, 11)) {
 			column.comment = result.GetString(row, 11);
@@ -2458,23 +2533,30 @@ bool PgTable::HasTableOidRowId() const {
 	       GetSchema().GetDatabase().Cast<PgDatabase>().GetVersion().type_v != PostgresInstanceType::REDSHIFT;
 }
 
-void PgTable::BindScan(ScanBindInput &input) {
-	auto &context = input.GetContext();
-	auto &database = GetSchema().GetDatabase().Cast<PgDatabase>();
-	PgScanBindData bind;
+void FillTableBindData(Context &context, PgDatabase &database, const PgTableInfo &info, PgScanBindData &bind) {
 	bind.database_name = database.GetName();
-	bind.schema_name = table_info.schema;
-	bind.table_name = table_info.name;
-	for (auto &column : table_info.columns) {
+	bind.schema_name = info.schema;
+	bind.table_name = info.name;
+	for (auto &column : info.columns) {
 		bind.names.push_back(column.pg_name);
 		bind.display_names.push_back(column.name);
 		bind.types.push_back(column.type);
 		bind.pg_type_names.push_back(column.pg_type_sql);
+		bind.column_types.push_back(column.pg_column_type);
 	}
-	bind.has_table_oid = HasTableOidRowId();
 	bind.type_config = PgTypeConfig::FromContext(context);
 	bind.query_mode = GetQueryMode(context);
 	bind.use_text_protocol = database.UseTextProtocol(context);
+	bind.redshift = database.GetVersion().type_v == PostgresInstanceType::REDSHIFT;
+	bind.check_column_types = database.CheckColumnTypes(context);
+}
+
+void PgTable::BindScan(ScanBindInput &input) {
+	auto &context = input.GetContext();
+	auto &database = GetSchema().GetDatabase().Cast<PgDatabase>();
+	PgScanBindData bind;
+	FillTableBindData(context, database, table_info, bind);
+	bind.has_table_oid = HasTableOidRowId();
 	// a scan in a transaction that modified the database runs on one thread, see PostgresScanInitGlobal
 	bind.SetTablePages(context, database, table_info.is_view ? 0 : table_info.pages, true);
 	// see https://www.postgresql.org/docs/current/storage-page-layout.html
@@ -2617,6 +2699,7 @@ public:
 				}
 			}
 		}
+		CheckColumnTypes(context, transaction, views, count);
 		auto uses_default = [&](idx_t c, idx_t r) {
 			auto kind = info.columns[columns[c]].default_kind;
 			return kind == 'g' || (kind == 'd' && !views[c].IsValid(r));
@@ -2643,6 +2726,23 @@ public:
 	}
 
 private:
+	//! Checks the types of the columns before their first values are sent
+	void CheckColumnTypes(Context &context, PgTransaction &transaction, const std::vector<VectorView> &views,
+	                      idx_t count) {
+		std::lock_guard<std::mutex> guard(check_lock);
+		if (!write_check) {
+			auto &database = table.GetSchema().GetDatabase().Cast<PgDatabase>();
+			write_check = std::make_unique<PgWriteCheck>(context, database, table.GetInfo(), columns,
+			                                             format == PgCopyFormat::TEXT);
+		}
+		if (!write_check->HasNewColumns(views, count)) {
+			return;
+		}
+		PGConnection *connection;
+		auto connection_guard = transaction.LockConnection(&context, connection);
+		write_check->Run(context, *connection);
+	}
+
 	void WriteRun(Context &context, PgTransaction &transaction, DataChunk &chunk, const std::vector<bool> &defaults,
 	              idx_t offset, idx_t count) {
 		auto &info = table.GetInfo();
@@ -2681,6 +2781,8 @@ private:
 	std::vector<idx_t> columns;
 	std::vector<int32_t> srids;
 	PgCopyFormat format;
+	std::mutex check_lock;
+	std::unique_ptr<PgWriteCheck> write_check;
 };
 
 class PgUpdate final : public VirtualTableModification {
@@ -2711,6 +2813,26 @@ public:
 			}
 			sql += ") ON COMMIT DROP";
 			transaction.Execute(&context, sql);
+		}
+		{
+			// the temporary table has the types of the catalog, the values are converted to them
+			std::vector<Vector> vectors;
+			std::vector<VectorView> views;
+			vectors.reserve(columns.size());
+			for (idx_t c = 0; c < columns.size(); c++) {
+				vectors.push_back(chunk.GetVector(c));
+				vectors.back().Flatten();
+				views.push_back(vectors.back().GetView());
+			}
+			if (!write_check) {
+				auto &database = table.GetSchema().GetDatabase().Cast<PgDatabase>();
+				write_check = std::make_unique<PgWriteCheck>(context, database, info, columns, true);
+			}
+			if (write_check->HasNewColumns(views, count)) {
+				PGConnection *check_connection;
+				auto check_guard = transaction.LockConnection(&context, check_connection);
+				write_check->Run(context, *check_connection);
+			}
 		}
 		auto write_columns = GetWriteColumns(chunk, columns.size(), {});
 		auto row_ids = chunk.GetVector(columns.size());
@@ -2766,7 +2888,15 @@ public:
 			sql += " AND " + pgutil::WriteIdentifier(info.name) + ".tableoid=" + pgutil::WriteIdentifier(temp_name) +
 			       ".__table_oid";
 		}
-		auto result = transaction.Query(&context, sql);
+		std::unique_ptr<PGResult> result;
+		{
+			// Postgres reports an error when it cannot convert the values of the temporary table: the type of a
+			// column has probably changed, the table is removed from the cache
+			PGConnection *connection;
+			auto guard = transaction.LockConnection(&context, connection);
+			TypeErrorScope type_errors(*connection);
+			result = transaction.Query(&context, sql);
+		}
 		VerifyAffectedRows(info, "UPDATE", result->AffectedRows(), update_count);
 	}
 
@@ -2775,6 +2905,7 @@ private:
 	std::vector<idx_t> columns;
 	std::string temp_name;
 	idx_t update_count = 0;
+	std::unique_ptr<PgWriteCheck> write_check;
 };
 
 class PgDelete final : public VirtualTableModification {

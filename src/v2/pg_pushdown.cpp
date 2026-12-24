@@ -1,4 +1,5 @@
 #include "pg_catalog.hpp"
+#include "pg_column_check.hpp"
 #include "pg_common.hpp"
 
 #include <algorithm>
@@ -653,6 +654,20 @@ public:
 	std::string WriteQuery(const JSONValue &node) {
 		CollectResultNodes(node);
 		return WriteQueryNode(node);
+	}
+
+	//! The check of the types of the columns of the tables that the written query reads or writes
+	std::shared_ptr<PgColumnCheck> BuildColumnCheck(PgDatabase &database) {
+		auto check = std::make_shared<PgColumnCheck>();
+		for (auto table : seen_tables) {
+			auto entry = used_columns.find(table);
+			if (entry == used_columns.end()) {
+				continue;
+			}
+			std::vector<idx_t> columns(entry->second.begin(), entry->second.end());
+			check->AddColumns(context, database, *table, columns);
+		}
+		return check;
 	}
 
 private:
@@ -1722,7 +1737,33 @@ private:
 		if (!table) {
 			Decline("the unknown table " + table_name);
 		}
-		return table->GetInfo();
+		auto &info = table->GetInfo();
+		if (std::find(seen_tables.begin(), seen_tables.end(), &info) == seen_tables.end()) {
+			seen_tables.push_back(&info);
+		}
+		return info;
+	}
+
+	//! A column of a table that the query reads or writes: its type is checked before the query is executed
+	void UseColumn(const PgColumnInfo *column) {
+		for (auto table : seen_tables) {
+			auto &columns = table->columns;
+			if (columns.empty()) {
+				continue;
+			}
+			std::less<const PgColumnInfo *> less;
+			if (!less(column, &columns.front()) && !less(&columns.back(), column)) {
+				used_columns[table].insert(static_cast<idx_t>(column - &columns.front()));
+				return;
+			}
+		}
+	}
+
+	//! All the columns of a table, e.g. of a * over it
+	void UseAllColumns(const PgTableInfo &info) {
+		for (auto &column : info.columns) {
+			UseColumn(&column);
+		}
 	}
 
 	std::string WriteTableAlias(const JSONValue &ref) {
@@ -2283,6 +2324,7 @@ private:
 		std::string name;
 		if (resolved.column) {
 			CheckColumnType(*resolved.column);
+			UseColumn(resolved.column);
 			name = resolved.relation->columns.empty() ? resolved.column->pg_name
 			                                          : resolved.relation->columns[resolved.index].first;
 		} else {
@@ -3447,6 +3489,13 @@ private:
 				}
 			}
 			auto relation_name = expr.GetString("relation_name");
+			if (!scopes.empty()) {
+				for (auto &relation : scopes.back().relations) {
+					if (relation.info && (relation_name.empty() || CIEquals(relation.binding, relation_name))) {
+						UseAllColumns(*relation.info);
+					}
+				}
+			}
 			if (scopes.empty() || scopes.back().using_columns.empty()) {
 				// the columns the cached entries have: Postgres reports a column that does not exist any more
 				auto expanded = WriteExpandedStar(relation_name);
@@ -5112,6 +5161,8 @@ private:
 		if (is_constant && constant.is_null) {
 			return "NULL";
 		}
+		// a NULL can be written to a column of any type, a value is converted to the cached one
+		UseColumn(&column);
 		auto native = NativeColumnType(column);
 		if (!native.empty()) {
 			auto &names = expr.GetItems("column_names");
@@ -5416,6 +5467,9 @@ private:
 			scopes.pop_back();
 			result += " VALUES " + values;
 		} else if (!default_values) {
+			for (auto column : target_columns) {
+				UseColumn(column);
+			}
 			for (auto column : columns) {
 				if (column->default_kind != 0) {
 					// NULL values would have to be replaced with the Postgres-side default
@@ -5803,6 +5857,9 @@ private:
 	//! ON CONFLICT DO UPDATE: the existing row, which unqualified columns of the scope (1-based) refer to
 	const Relation *on_conflict_target = nullptr;
 	idx_t on_conflict_scope = 0;
+	//! The tables of the query, in the order they were found, and the columns of them it reads or writes
+	std::vector<const PgTableInfo *> seen_tables;
+	std::map<const PgTableInfo *, std::set<idx_t>> used_columns;
 };
 
 //! Whether the query is a plain scan of one table, which the table scan runs with its projection and filters
@@ -6012,12 +6069,16 @@ void PgDatabase::PushdownRemoteQuery(QueryPushdownInput &input) {
 	bool requires_time_zone;
 	bool requires_iso_date_style;
 	bool has_returning = false;
+	std::shared_ptr<PgColumnCheck> column_check;
 	try {
 		PgSQLWriter writer(context, transaction, input, HasBinaryCollation(context));
 		writer.root = &node;
 		sql = modification ? writer.WriteModification(node, has_returning) : writer.WriteQuery(node);
 		requires_time_zone = writer.requires_time_zone;
 		requires_iso_date_style = writer.requires_iso_date_style;
+		if (CheckColumnTypes(context)) {
+			column_check = writer.BuildColumnCheck(*this);
+		}
 	} catch (NotPushable &ex) {
 		debug(ex.reason);
 		if (modification) {
@@ -6037,6 +6098,13 @@ void PgDatabase::PushdownRemoteQuery(QueryPushdownInput &input) {
 		// reverted at the end of the transaction
 		preliminary_queries.push_back(Value::Create(factory, varchar_t("SET LOCAL DateStyle = 'ISO'")));
 	}
+	// the bind of the postgres_query describes the columns together with the query
+	auto check_key = sql;
+	while (!check_key.empty() &&
+	       (std::isspace(static_cast<unsigned char>(check_key.back())) || check_key.back() == ';')) {
+		check_key.pop_back();
+	}
+	transaction.SetColumnCheck(check_key, std::move(column_check));
 	input.SetFunctionName("postgres_query");
 	input.AddArgument(Value::Create(factory, varchar_t(name)));
 	input.AddArgument(Value::Create(factory, varchar_t(sql)));

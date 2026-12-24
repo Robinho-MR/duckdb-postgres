@@ -30,6 +30,7 @@ class PgDatabase;
 class PgSchema;
 class PgTransaction;
 class PgTableSet;
+class PgColumnCheck;
 struct PgCatalogItem;
 
 enum class PgIsolationLevel { READ_COMMITTED, REPEATABLE_READ, SERIALIZABLE };
@@ -46,6 +47,8 @@ struct PgColumnInfo {
 	PgType type;
 	//! The type of the column as Postgres writes it, e.g. "character varying(10)"
 	std::string pg_type_sql;
+	//! The OID and the modifier of the type, a scan checks that they have not changed
+	PgColumnType pg_column_type;
 	//! The schema-qualified name of the Postgres type, empty for arrays or when it is not known
 	std::string pg_type_name;
 	bool not_null = false;
@@ -203,6 +206,15 @@ public:
 	PgDatabase &GetDatabase() {
 		return database;
 	}
+	//! A number that is unique in the process for every transaction
+	uint64_t GetSerial() const {
+		return serial;
+	}
+	//! Passes the check of the columns of a query that is pushed down to the bind of its postgres_query: they are
+	//! described in the same round trip as the query
+	void SetColumnCheck(const std::string &sql, std::shared_ptr<PgColumnCheck> check);
+	//! Returns nothing when there is nothing to check
+	std::shared_ptr<PgColumnCheck> TakeColumnCheck(const std::string &sql);
 	//! The query whose modification was left to DuckDB: its queries run locally too, as in the original
 	std::optional<idx_t> declined_modification_query;
 	//! The connection of the transaction, in the transaction (begun first) and not used by a scan
@@ -274,6 +286,9 @@ private:
 private:
 	PgDatabase &database;
 	bool read_only;
+	const uint64_t serial;
+	std::mutex column_checks_lock;
+	std::map<std::string, std::shared_ptr<PgColumnCheck>> column_checks;
 	std::recursive_mutex connection_lock;
 	PgPooledConnection connection;
 	bool started = false;
@@ -570,6 +585,11 @@ public:
 	                                                      const std::string &schema);
 	//! The types are read again when they are used the next time
 	void InvalidateTypes();
+	//! Whether the scans of the tables check that the types of the columns are still the ones in the catalog
+	bool CheckColumnTypes(Context &context) const;
+	//! The type of a column of a table was changed in Postgres: the table is removed from the cache when the query of
+	//! the context ends with an error, and so are the other tables the query has looked up
+	void MarkTableChanged(Context &context, const std::string &schema, const std::string &table);
 	//! Forgets what was read of the catalog of Postgres
 	void ClearCache();
 	//! The same for all the attached Postgres databases

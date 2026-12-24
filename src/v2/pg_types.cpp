@@ -401,6 +401,64 @@ PgType PostgresOidToDuckDB(const PgTypeConfig &config, uint32_t oid, int typmod)
 	return result;
 }
 
+//! Redshift describes the GEOMETRY columns of a query with another OID than its catalog has
+static uint32_t NormalizeRedshiftOid(uint32_t oid) {
+	return oid == 3999 ? 3000 : oid;
+}
+
+bool ColumnTypeMatches(bool redshift, const PgTypeConfig &config, const PgColumnType &described,
+                       const PgColumnType &expected, const PgType &expected_type) {
+	if (expected_type.info == PgTypeAnnotation::CAST_TO_VARCHAR) {
+		// Postgres casts the values to VARCHAR, whatever their type is
+		return true;
+	}
+	bool same_oid = redshift ? NormalizeRedshiftOid(described.oid) == NormalizeRedshiftOid(expected.oid)
+	                         : described.oid == expected.oid;
+	if (same_oid && described.type_modifier == expected.type_modifier) {
+		return true;
+	}
+	// another type is fine when it is read in the same way, e.g. VARCHAR(10) and TEXT
+	PgTypeData type_data;
+	type_data.type_name = PostgresOidToName(described.oid);
+	type_data.type_modifier = described.type_modifier;
+	type_data.redshift = redshift;
+	auto type = PostgresTypeToDuckDB(config, type_data, nullptr);
+	if (expected.oid == 0 && type.info == PgTypeAnnotation::CAST_TO_VARCHAR) {
+		// neither type is known by its OID: a column of a user-defined type (or of an array of it)
+		switch (expected_type.id) {
+		case LogicalTypeId::ENUM:
+		case LogicalTypeId::STRUCT:
+		case LogicalTypeId::LIST:
+		case LogicalTypeId::GEOMETRY:
+			return true;
+		default:
+			return false;
+		}
+	}
+	if (type.info != expected_type.info) {
+		return false;
+	}
+	// the number of dimensions of an array is not a part of its type in Postgres: compare the types of the elements
+	const PgType *element = &type;
+	const PgType *expected_element = &expected_type;
+	if (type.id == LogicalTypeId::LIST && expected_type.id == LogicalTypeId::LIST) {
+		while (element->id == LogicalTypeId::LIST && !element->children.empty()) {
+			element = &element->children[0];
+		}
+		while (expected_element->id == LogicalTypeId::LIST && !expected_element->children.empty()) {
+			expected_element = &expected_element->children[0];
+		}
+	}
+	if (element->info != expected_element->info) {
+		return false;
+	}
+	if (element->id == LogicalTypeId::VARCHAR && expected_element->id == LogicalTypeId::VARCHAR) {
+		// a column that was created by DuckDB can have an alias (JSON)
+		return true;
+	}
+	return element->id == expected_element->id && element->sql == expected_element->sql;
+}
+
 //===--------------------------------------------------------------------===//
 // DuckDB -> Postgres
 //===--------------------------------------------------------------------===//
