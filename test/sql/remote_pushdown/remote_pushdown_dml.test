@@ -175,6 +175,42 @@ SELECT * FROM s.rp_dml ORDER BY id
 4	replaced	0.0	NULL	42.00
 5	five	NULL	NULL	42.00
 
+# A UNIQUE key other than the primary key is a valid conflict target and is pushed
+statement ok
+CREATE OR REPLACE TABLE s.rp_dml_uk (id INTEGER PRIMARY KEY, code VARCHAR UNIQUE, v VARCHAR)
+
+statement ok
+INSERT INTO s.rp_dml_uk VALUES (1, 'a', 'one')
+
+query II
+EXPLAIN INSERT INTO s.rp_dml_uk VALUES (2, 'a', 'two') ON CONFLICT (code) DO UPDATE SET v = excluded.v
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ON CONFLICT \("code"\) DO UPDATE SET "v" = "excluded"."v".*
+
+statement ok
+INSERT INTO s.rp_dml_uk VALUES (2, 'a', 'two') ON CONFLICT (code) DO UPDATE SET v = excluded.v
+
+query III
+SELECT * FROM s.rp_dml_uk
+----
+1	a	two
+
+# A conflict target that is not a key stays local and fails in the binder
+statement error
+INSERT INTO s.rp_dml_uk VALUES (3, 'b', 'three') ON CONFLICT (v) DO NOTHING
+----
+The specified columns as conflict target are not referenced by a UNIQUE/PRIMARY KEY CONSTRAINT
+
+statement error
+INSERT INTO s.rp_dml_uk VALUES (3, 'b', 'three') ON CONFLICT (code, v) DO NOTHING
+----
+The specified columns as conflict target are not referenced by a UNIQUE/PRIMARY KEY CONSTRAINT
+
+query I
+SELECT COUNT(*) FROM s.rp_dml_uk
+----
+1
+
 # DML is executed within the DuckDB transaction
 statement ok
 BEGIN
@@ -389,3 +425,6 @@ CALL postgres_execute('s', 'DROP TYPE rp_dml_mood')
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE rp_dml_defaults')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_dml_uk')
