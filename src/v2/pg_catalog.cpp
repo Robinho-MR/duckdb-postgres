@@ -2308,7 +2308,11 @@ void PgSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		sql += " TO " + pgutil::WriteIdentifier(std::string(input.GetNewName()));
 		break;
 	case Alteration::ADD_COLUMN: {
-		sql += " ADD COLUMN  " + pgutil::WriteIdentifier(std::string(input.GetNewName())) + " ";
+		sql += " ADD COLUMN  ";
+		if (input.GetIfExists()) {
+			sql += "IF NOT EXISTS ";
+		}
+		sql += pgutil::WriteIdentifier(std::string(input.GetNewName())) + " ";
 		// the type as DuckDB writes it, like the original extension (DOUBLE is FLOAT, float8 in Postgres)
 		sql += input.GetColumnType().ToText();
 		auto default_value = input.GetColumnDefault();
@@ -2318,7 +2322,11 @@ void PgSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		break;
 	}
 	case Alteration::DROP_COLUMN:
-		sql += " DROP COLUMN  " + pgutil::WriteIdentifier(PgColumnName(pg_table, std::string(input.GetColumnName())));
+		sql += " DROP COLUMN  ";
+		if (input.GetIfExists()) {
+			sql += "IF EXISTS ";
+		}
+		sql += pgutil::WriteIdentifier(PgColumnName(pg_table, std::string(input.GetColumnName())));
 		break;
 	case Alteration::SET_COLUMN_NOT_NULL:
 	case Alteration::DROP_COLUMN_NOT_NULL:

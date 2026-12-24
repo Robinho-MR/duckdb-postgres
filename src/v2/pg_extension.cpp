@@ -289,5 +289,9 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	          nullptr, true);
 
 	auto catalog = VirtualCatalog::Create<PgDatabase>(factory, POSTGRES_CATALOG_TYPE);
+	// as the original: PG_INSERT, PG_CREATE_TABLE_AS, PG_UPDATE and PG_DELETE
+	catalog.SetOperatorPrefix("PG");
+	// Postgres checks the columns of an alteration, with its own messages, as in the original
+	catalog.SetValidatesAlterations(true);
 	extension.Register(catalog);
 }
